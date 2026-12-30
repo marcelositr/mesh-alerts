@@ -50,15 +50,15 @@ jobs:
         run: |
           python - <<'PY'
           from mesh_alerts.config import load_config, municipality_map
-          from mesh_alerts.region import carregar_limites
+          from mesh_alerts.region import load_municipal_boundaries
 
           config = load_config()
           try:
-              carregar_limites(
+              load_municipal_boundaries(
                   municipality_map(config),
                   config["fontes"]["malhas_ibge"],
                   timeout=20,
-                  tentativas=2,
+                  attempts=2,
               )
           except Exception as exc:
               print(f"::warning::IBGE live probe failed: {exc}")

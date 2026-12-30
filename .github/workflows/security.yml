@@ -33,8 +33,10 @@ jobs:
         run: ruff check --output-format=github --select E4,E7,E9,F src tests
       - name: Scan Python source with Bandit
         run: bandit -r src -ll
-      - name: Audit declared runtime dependencies
-        run: pip-audit -r requirements.txt
+      - name: Audit installed environment dependencies
+        # pyproject.toml is the single dependency source; audit the
+        # environment installed from it (editable project skipped).
+        run: pip-audit --skip-editable
 
   workflow-analysis:
     name: GitHub Actions workflow analysis

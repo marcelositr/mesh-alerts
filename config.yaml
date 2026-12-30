@@ -44,7 +44,16 @@ servico:
   # Orçamento por mensagem em bytes UTF-8 (não caracteres); máximo 220.
   limite_mensagem_caracteres: 220
   # Pausa para permitir que o pacote enfileirado seja transmitido pelo rádio.
-  intervalo_entre_mensagens_segundos: 3
+  # Mínimo validado: 5 segundos.
+  intervalo_entre_mensagens_segundos: 5
+  # Teto de mensagens despachadas por ciclo; o restante aguarda o próximo
+  # ciclo, em ordem de severidade/urgência e depois idade.
+  max_mensagens_por_ciclo: 5
+  # Malha municipal do IBGE renovada em segundo plano neste intervalo;
+  # falha de renovação mantém a malha anterior com aviso no log.
+  renovacao_malha_ibge_dias: 30
+  # Idade máxima do cache da malha aceita como fallback na inicialização.
+  idade_maxima_cache_malha_dias: 90
 
 fontes:
   feed_cap: "https://idapfile.mdr.gov.br/idap/api/rss/cap"
@@ -60,6 +69,7 @@ inmet:
     "06:00": "manha"
     "12:00": "tarde"
     "18:00": "noite"
-  intervalo_entre_mensagens_segundos: 3
+  # Mínimo validado: 5 segundos.
+  intervalo_entre_mensagens_segundos: 5
   intervalo_entre_municipios_segundos: 30
 

@@ -23,6 +23,10 @@ from .cap import NS, active_alert_entries, info_is_current, intersecting_municip
 
 # The national IDAP feed can exceed 16 MiB even when gzip is requested.
 # Keep the network body bounded and aligned with the decompression ceiling.
+# A cached IBGE mesh older than this is not trusted as fallback: municipal
+# boundaries change rarely, but a year-old mesh silently misclassifies
+# alerts. The continuous service renews the mesh every 30 days by default.
+MAX_BOUNDARY_CACHE_AGE_DAYS = 90
 MAX_HTTP_RESPONSE_BYTES = 64 * 1024 * 1024
 MAX_LOCAL_FILE_BYTES = 16 * 1024 * 1024
 MAX_DECOMPRESSED_BYTES = 64 * 1024 * 1024
@@ -247,9 +251,17 @@ def carregar_limites_de_arquivo(caminho, municipios):
 
 
 def carregar_limites_com_cache(
-    municipios, base_url, cache_path, timeout=12, tentativas=2
+    municipios, base_url, cache_path, timeout=12, tentativas=2,
+    max_cache_age_days=MAX_BOUNDARY_CACHE_AGE_DAYS,
 ):
-    """Load current IBGE boundaries, falling back to a previously validated local cache."""
+    """Load current IBGE boundaries, falling back to a validated local cache.
+
+    The fallback cache is only used while younger than
+    ``max_cache_age_days`` (default 90 days); older than that, failing loud
+    beats classifying alerts against a stale mesh.
+    """
+    if max_cache_age_days < 1:
+        raise ValueError("max_cache_age_days deve ser >= 1")
     try:
         boundaries = carregar_limites(
             municipios,
@@ -263,12 +275,12 @@ def carregar_limites_com_cache(
         cache_file = Path(cache_path)
         if not cache_file.is_file():
             raise
-        cache_age_seconds = time.time() - cache_file.stat().st_mtime
-        max_cache_age_seconds = 365 * 24 * 60 * 60
+        cache_age_seconds = max(0.0, time.time() - cache_file.stat().st_mtime)
+        max_cache_age_seconds = max_cache_age_days * 24 * 60 * 60
         if cache_age_seconds > max_cache_age_seconds:
             raise RuntimeError(
                 f"IBGE indisponível ({live_error}) e cache municipal excede "
-                f"a idade máxima de 365 dias: {cache_file}"
+                f"a idade máxima de {max_cache_age_days} dias: {cache_file}"
             ) from live_error
         try:
             boundaries = carregar_limites_de_arquivo(cache_file, municipios)
@@ -278,7 +290,6 @@ def carregar_limites_com_cache(
                 f"({cache_file}: {cache_error})"
             ) from live_error
         return boundaries, True, str(live_error)
-
 
 def avisos_poligonos_invalidos(alert, now=None):
     avisos = []

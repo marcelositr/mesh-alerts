@@ -1,7 +1,7 @@
 import sqlite3
 import tempfile
 import unittest
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from mesh_alerts.state import AlertStateStore
@@ -35,6 +35,36 @@ class AlertStateStoreTests(unittest.TestCase):
         }
         args.update(overrides)
         return self.store.process_cap_alert(**args)
+
+    def test_claim_next_orders_by_severity_urgency_then_age(self):
+        def queue(identifier, severity, urgency, minutes_ago):
+            self.add_alert(
+                identifier=identifier,
+                payload={"headline": identifier, "severity": severity,
+                         "urgency": urgency},
+                message_text=identifier,
+                now=NOW - timedelta(minutes=minutes_ago),
+            )
+
+        queue("minor-old", "Minor", "Immediate", 50)
+        queue("severe-expected", "Severe", "Expected", 40)
+        queue("extreme-new", "Extreme", "Future", 1)
+        queue("severe-immediate-newer", "Severe", "Immediate", 10)
+        queue("severe-immediate-older", "Severe", "Immediate", 20)
+        queue("unknown", "Unknown", "Unknown", 60)
+
+        order = []
+        while (item := self.store.claim_next()) is not None:
+            order.append(item["identifier"])
+            self.store.mark_sent(item["id"])
+        self.assertEqual(order, [
+            "extreme-new",
+            "severe-immediate-older",
+            "severe-immediate-newer",
+            "severe-expected",
+            "minor-old",
+            "unknown",
+        ])
 
     def test_alert_is_queued_once_even_after_store_reopens(self):
         self.assertEqual(self.add_alert(), "queued")

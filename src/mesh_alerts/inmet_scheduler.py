@@ -1,7 +1,10 @@
 """Persistent INMET bulletin scheduling with transmission disabled by default.
 
-Delivery state is stored before transport invocation to prevent automatic
-retransmission after interruption. Uncertain transport failures require review.
+Delivery state is claimed atomically before preparation/transport so two
+schedulers sharing one database cannot duplicate a bulletin. Transport
+failures are retryable up to a bounded number of attempts (status
+``unavailable`` while attempts remain, then ``failed`` for operator
+resolution); a crash after claiming leaves ``reserved`` for review.
 """
 
 from __future__ import annotations
@@ -9,7 +12,8 @@ from __future__ import annotations
 import logging
 import sqlite3
 import time
-from datetime import datetime, timedelta
+import uuid
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable
 from zoneinfo import ZoneInfo
@@ -21,6 +25,9 @@ from .inmet import (
 )
 
 LOG = logging.getLogger(__name__)
+# Bounded transport retries: a node that drops once must not lose the
+# bulletin, but a dead node must not be retried forever.
+MAX_TRANSPORT_ATTEMPTS = 3
 Transport = Callable[[str], None]
 MessageBuilder = Callable[[dict[str, Any], str, datetime], str]
 
@@ -29,6 +36,7 @@ def _connect(database: str | Path) -> sqlite3.Connection:
     path = Path(database)
     path.parent.mkdir(parents=True, exist_ok=True)
     connection = sqlite3.connect(path, timeout=30)
+    connection.execute("PRAGMA busy_timeout=30000")
     connection.execute(
         """CREATE TABLE IF NOT EXISTS inmet_bulletins (
             local_date TEXT NOT NULL,
@@ -37,30 +45,38 @@ def _connect(database: str | Path) -> sqlite3.Connection:
             status TEXT NOT NULL CHECK(status IN ('reserved', 'sent', 'failed', 'unavailable')),
             updated_at TEXT NOT NULL,
             detail TEXT,
+            attempts INTEGER NOT NULL DEFAULT 0,
             PRIMARY KEY (local_date, period, municipality_code)
         )"""
     )
+    columns = {
+        row[1] for row in connection.execute("PRAGMA table_info(inmet_bulletins)")
+    }
+    if "attempts" not in columns:
+        connection.execute(
+            "ALTER TABLE inmet_bulletins "
+            "ADD COLUMN attempts INTEGER NOT NULL DEFAULT 0"
+        )
     connection.commit()
     return connection
-
 
 def list_bulletin_status(
     database: str | Path,
     *,
     local_date: str | None = None,
-) -> list[dict[str, str | None]]:
+) -> list[dict[str, Any]]:
     """Return persisted delivery records for operator reconciliation; never sends."""
     connection = _connect(database)
     try:
         if local_date is None:
             rows = connection.execute(
-                """SELECT local_date, period, municipality_code, status, updated_at, detail
+                """SELECT local_date, period, municipality_code, status, updated_at, detail, attempts
                    FROM inmet_bulletins
                    ORDER BY local_date DESC, period, municipality_code"""
             ).fetchall()
         else:
             rows = connection.execute(
-                """SELECT local_date, period, municipality_code, status, updated_at, detail
+                """SELECT local_date, period, municipality_code, status, updated_at, detail, attempts
                    FROM inmet_bulletins WHERE local_date=?
                    ORDER BY period, municipality_code""",
                 (local_date,),
@@ -73,6 +89,7 @@ def list_bulletin_status(
                 "status": row[3],
                 "updated_at": row[4],
                 "detail": row[5],
+                "attempts": row[6],
             }
             for row in rows
         ]
@@ -144,10 +161,11 @@ def process_bulletin(
             municipality, period, config=config, now=when
         )
     )
-    # "retryable" counts preparation failures (forecast unavailable or API
-    # error) that persisted nothing and may succeed on a later attempt inside
-    # the recovery window. Transport failures are never retryable: delivery
-    # outcome is uncertain and must not be retransmitted automatically.
+    # "retryable" counts failures that may succeed on a later attempt inside
+    # the recovery window: preparation failures (forecast unavailable or API
+    # error, nothing persisted as sent) and transport failures with attempts
+    # remaining. Exhausted transport failures become 'failed' for the
+    # operator resolution command.
     counts = {
         "prepared": 0, "sent": 0, "duplicate": 0,
         "unavailable": 0, "failed": 0, "retryable": 0,
@@ -157,18 +175,23 @@ def process_bulletin(
         municipalities = config["municipios"]
         municipality_processed = False
         last_delivery_time = None
-        message_interval = int(inmet.get("intervalo_entre_mensagens_segundos", 3))
+        message_interval = int(inmet.get("intervalo_entre_mensagens_segundos", 5))
         for municipality in municipalities:
             code = str(municipality["codigo_ibge"])
             exists = connection.execute(
-                "SELECT status, updated_at FROM inmet_bulletins "
+                "SELECT status, updated_at, attempts, detail FROM inmet_bulletins "
                 "WHERE local_date=? AND period=? AND municipality_code=?",
                 (local_date, period, code),
             ).fetchone()
-            if exists:
+            retryable_existing = bool(
+                exists
+                and exists[0] == "unavailable"
+                and int(exists[2] or 0) < MAX_TRANSPORT_ATTEMPTS
+            )
+            if exists and not retryable_existing:
                 # Recover the previous delivery timestamp so a restarted process
                 # waits only the remaining interval, not a fresh full interval.
-                if exists[0] in {"reserved", "sent", "failed"}:
+                if exists[0] in {"reserved", "sent", "failed", "unavailable"}:
                     try:
                         candidate = datetime.fromisoformat(exists[1])
                         if last_delivery_time is None or candidate > last_delivery_time:
@@ -184,7 +207,8 @@ def process_bulletin(
                 if last_delivery_time is None:
                     last_delivery = connection.execute(
                         "SELECT updated_at FROM inmet_bulletins "
-                        "WHERE local_date=? AND period=? AND status IN ('reserved', 'sent', 'failed') "
+                        "WHERE local_date=? AND period=? "
+                        "AND status IN ('reserved', 'sent', 'failed', 'unavailable') "
                         "ORDER BY updated_at DESC LIMIT 1",
                         (local_date, period),
                     ).fetchone()
@@ -203,14 +227,71 @@ def process_bulletin(
                     instant += timedelta(seconds=remaining)
 
             municipality_processed = True
+
+            # Atomic claim before preparation/transport: INSERT ... ON
+            # CONFLICT DO NOTHING (or a conditional UPDATE for a retryable
+            # row) closes the check-then-insert race between two schedulers
+            # sharing this database. The reservation token in ``detail``
+            # ensures only the claiming process finalizes the row.
+            claim_token = f"reserva:{uuid.uuid4().hex}"
+            claimed_attempts = int(exists[2] or 0) if retryable_existing else 0
+            previous_detail = exists[3] if retryable_existing else None
+            if not simulate:
+                if retryable_existing:
+                    cursor = connection.execute(
+                        "UPDATE inmet_bulletins "
+                        "SET status='reserved', updated_at=?, detail=? "
+                        "WHERE local_date=? AND period=? AND municipality_code=? "
+                        "AND status='unavailable' AND attempts<?",
+                        (instant.isoformat(), claim_token, local_date, period,
+                         code, MAX_TRANSPORT_ATTEMPTS),
+                    )
+                else:
+                    cursor = connection.execute(
+                        "INSERT INTO inmet_bulletins "
+                        "(local_date, period, municipality_code, status, "
+                        " updated_at, detail, attempts) "
+                        "VALUES (?, ?, ?, 'reserved', ?, ?, 0) "
+                        "ON CONFLICT(local_date, period, municipality_code) "
+                        "DO NOTHING",
+                        (local_date, period, code, instant.isoformat(), claim_token),
+                    )
+                connection.commit()
+                if cursor.rowcount != 1:
+                    counts["duplicate"] += 1
+                    continue
+
+            def release_claim() -> None:
+                """Undo the claim after a preparation failure, keeping retries."""
+                if simulate:
+                    return
+                if retryable_existing:
+                    connection.execute(
+                        "UPDATE inmet_bulletins "
+                        "SET status='unavailable', detail=? "
+                        "WHERE local_date=? AND period=? AND municipality_code=? "
+                        "AND detail=?",
+                        (previous_detail, local_date, period, code, claim_token),
+                    )
+                else:
+                    connection.execute(
+                        "DELETE FROM inmet_bulletins "
+                        "WHERE local_date=? AND period=? AND municipality_code=? "
+                        "AND detail=?",
+                        (local_date, period, code, claim_token),
+                    )
+                connection.commit()
+
             try:
                 message = builder(municipality, period, instant)
             except ForecastUnavailableError as exc:
+                release_claim()
                 LOG.warning("Previsão indisponível para %s: %s", municipality["nome"], exc)
                 counts["unavailable"] += 1
                 counts["retryable"] += 1
                 continue
             except Exception:
+                release_claim()
                 LOG.exception("Falha ao preparar previsão de %s", municipality["nome"])
                 counts["failed"] += 1
                 counts["retryable"] += 1
@@ -221,14 +302,8 @@ def process_bulletin(
                 LOG.info("SIMULAÇÃO: %s", message.replace("\n", " | "))
                 continue
 
-            # Reserve before external I/O: after a crash, this municipality is never
-            # retransmitted automatically, avoiding a duplicate radio bulletin.
-            connection.execute(
-                "INSERT INTO inmet_bulletins VALUES (?, ?, ?, 'reserved', ?, NULL)",
-                (local_date, period, code, instant.isoformat()),
-            )
-            connection.commit()
             delivery_time = instant
+            attempts = claimed_attempts + 1
             try:
                 transport_sender(message)
                 # The Meshtastic client queues packets asynchronously. Wait before
@@ -237,23 +312,35 @@ def process_bulletin(
                     sleep(float(message_interval))
                     instant += timedelta(seconds=message_interval)
             except Exception as exc:
-                LOG.exception(
-                    "Envio falhou/ficou incerto para %s; não haverá retry automático",
-                    municipality["nome"],
+                exhausted = attempts >= MAX_TRANSPORT_ATTEMPTS
+                status = "failed" if exhausted else "unavailable"
+                LOG.warning(
+                    "Envio falhou para %s (tentativa %s/%s): %s%s",
+                    municipality["nome"], attempts, MAX_TRANSPORT_ATTEMPTS, exc,
+                    "; sem novas tentativas automáticas" if exhausted
+                    else "; nova tentativa dentro da janela",
                 )
                 connection.execute(
-                    "UPDATE inmet_bulletins SET status='failed', updated_at=?, detail=? "
-                    "WHERE local_date=? AND period=? AND municipality_code=?",
-                    (datetime.now(timezone).isoformat(), str(exc)[:500], local_date, period, code),
+                    "UPDATE inmet_bulletins "
+                    "SET status=?, attempts=?, updated_at=?, detail=? "
+                    "WHERE local_date=? AND period=? AND municipality_code=? "
+                    "AND detail=?",
+                    (status, attempts, datetime.now(timezone).isoformat(),
+                     str(exc)[:500], local_date, period, code, claim_token),
                 )
                 connection.commit()
                 counts["failed"] += 1
+                if not exhausted:
+                    counts["retryable"] += 1
                 last_delivery_time = delivery_time
             else:
                 connection.execute(
-                    "UPDATE inmet_bulletins SET status='sent', updated_at=? "
-                    "WHERE local_date=? AND period=? AND municipality_code=?",
-                    (datetime.now(timezone).isoformat(), local_date, period, code),
+                    "UPDATE inmet_bulletins "
+                    "SET status='sent', attempts=?, updated_at=?, detail=NULL "
+                    "WHERE local_date=? AND period=? AND municipality_code=? "
+                    "AND detail=?",
+                    (attempts, datetime.now(timezone).isoformat(),
+                     local_date, period, code, claim_token),
                 )
                 connection.commit()
                 counts["sent"] += 1
@@ -261,3 +348,75 @@ def process_bulletin(
     finally:
         connection.close()
     return counts
+
+
+def resolve_bulletin(
+    database: str | Path,
+    local_date: str,
+    period: str,
+    municipality_code: str,
+    *,
+    resolution: str,
+    now: datetime | None = None,
+) -> dict[str, str]:
+    """Resolve a failed/reserved/unavailable bulletin without editing the DB by hand.
+
+    Equivalent of the CAP ``--resolve-uncertain``: ``sent`` records that the
+    operator confirmed delivery; ``retry`` removes the reservation so the
+    next scheduler run for that slot may send it again. ``sent`` here also
+    only means accepted by the local node (wantAck is disabled).
+    """
+    if resolution not in {"sent", "retry"}:
+        raise ValueError("resolution deve ser 'sent' ou 'retry'.")
+    if period not in {"manha", "tarde", "noite"}:
+        raise ValueError(f"Período INMET inválido: {period!r}.")
+    try:
+        date.fromisoformat(local_date)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"Data local inválida: {local_date!r}; use AAAA-MM-DD.") from exc
+    code = str(municipality_code).strip()
+    if not code.isdigit() or len(code) != 7:
+        raise ValueError(f"Código IBGE inválido: {municipality_code!r}.")
+    instant = now or datetime.now(timezone.utc)
+    if instant.tzinfo is None:
+        instant = instant.replace(tzinfo=timezone.utc)
+    connection = _connect(database)
+    try:
+        row = connection.execute(
+            "SELECT status FROM inmet_bulletins "
+            "WHERE local_date=? AND period=? AND municipality_code=?",
+            (local_date, period, code),
+        ).fetchone()
+        if row is None:
+            raise ValueError(
+                f"Boletim INMET não encontrado: {local_date} {period} {code}."
+            )
+        if row[0] not in {"failed", "reserved", "unavailable"}:
+            raise ValueError(
+                f"Boletim INMET {local_date} {period} {code} está '{row[0]}'; "
+                "só 'failed'/'reserved'/'unavailable' podem ser resolvidos."
+            )
+        if resolution == "sent":
+            connection.execute(
+                "UPDATE inmet_bulletins SET status='sent', updated_at=?, detail=NULL "
+                "WHERE local_date=? AND period=? AND municipality_code=?",
+                (instant.isoformat(), local_date, period, code),
+            )
+            final_status = "sent"
+        else:
+            connection.execute(
+                "DELETE FROM inmet_bulletins "
+                "WHERE local_date=? AND period=? AND municipality_code=?",
+                (local_date, period, code),
+            )
+            final_status = "retry"
+        connection.commit()
+    finally:
+        connection.close()
+    return {
+        "local_date": local_date,
+        "period": period,
+        "municipality_code": code,
+        "resolution": resolution,
+        "status": final_status,
+    }

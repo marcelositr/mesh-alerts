@@ -64,12 +64,22 @@ def load_configuration(path: str | Path = DEFAULT_CONFIG_PATH) -> dict[str, Any]
         if period not in VALID_PERIODS:
             raise ValueError(f"Período INMET inválido para {scheduled_time}: {period!r}.")
     for key in (
-        "intervalo_entre_mensagens_segundos",
         "intervalo_entre_municipios_segundos",
         "janela_recuperacao_minutos",
     ):
         value = inmet.get(key)
         if not isinstance(value, int) or isinstance(value, bool) or value < 0:
             raise ValueError(f"inmet.{key} deve ser um inteiro maior ou igual a zero.")
+    # Same 5s floor as the CAP service: no flooding the mesh by typo.
+    message_interval = inmet.get("intervalo_entre_mensagens_segundos")
+    if (
+        not isinstance(message_interval, int)
+        or isinstance(message_interval, bool)
+        or message_interval < 5
+    ):
+        raise ValueError(
+            "inmet.intervalo_entre_mensagens_segundos deve ser um inteiro "
+            "maior ou igual a 5."
+        )
 
     return config

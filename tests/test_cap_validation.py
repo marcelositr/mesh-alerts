@@ -232,13 +232,13 @@ class CapValidationTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             cache_path = Path(directory) / "ibge-boundaries.geojson"
             cache_path.write_text(fixture.read_text(encoding="utf-8"), encoding="utf-8")
-            expired_timestamp = time.time() - 400 * 24 * 60 * 60
+            expired_timestamp = time.time() - 100 * 24 * 60 * 60
             os.utime(cache_path, (expired_timestamp, expired_timestamp))
             with patch(
                 "mesh_alerts.region.carregar_limites",
                 side_effect=RuntimeError("IBGE timeout"),
             ):
-                with self.assertRaisesRegex(RuntimeError, "idade máxima de 365 dias"):
+                with self.assertRaisesRegex(RuntimeError, "idade máxima de 90 dias"):
                     load_municipal_boundaries_with_cache(
                         municipalities,
                         "https://servicodados.ibge.gov.br/api/v3/malhas/municipios",

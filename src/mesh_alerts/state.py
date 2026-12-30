@@ -17,6 +17,23 @@ from typing import Any, Iterator, Sequence
 VALID_MESSAGE_TYPES = {"Alert", "Update", "Cancel"}
 VALID_OUTBOX_STATES = {"pending", "sending", "sent", "uncertain", "failed"}
 
+# Dispatch order: CAP severity first, then urgency, then age. Unknown or
+# missing classification ranks last instead of jumping the queue.
+SEVERITY_RANKS = {"extreme": 0, "severe": 1, "moderate": 2, "minor": 3}
+URGENCY_RANKS = {"immediate": 0, "expected": 1, "future": 2, "past": 3}
+UNKNOWN_RANK = 4
+
+
+def _priority_ranks(payload: Any) -> tuple[int, int]:
+    if not isinstance(payload, dict):
+        return UNKNOWN_RANK, UNKNOWN_RANK
+    severity = str(payload.get("severity") or "").strip().casefold()
+    urgency = str(payload.get("urgency") or "").strip().casefold()
+    return (
+        SEVERITY_RANKS.get(severity, UNKNOWN_RANK),
+        URGENCY_RANKS.get(urgency, UNKNOWN_RANK),
+    )
+
 
 def _utc_now() -> str:
     return datetime.now(timezone.utc).isoformat()
@@ -62,6 +79,8 @@ def _queue_messages(
     destination: str,
     now_text: str,
     resurrect_invalidated: bool = False,
+    severity_rank: int = UNKNOWN_RANK,
+    urgency_rank: int = UNKNOWN_RANK,
 ) -> int:
     """Enqueue each packet at most once, keyed by sender/identifier/action/index."""
     queued = 0
@@ -74,9 +93,11 @@ def _queue_messages(
         cursor = connection.execute(
             """INSERT OR IGNORE INTO outbox
                (message_key, sender, identifier, action, destination,
-                message_text, status, created_at, updated_at)
-               VALUES (?, ?, ?, ?, ?, ?, 'pending', ?, ?)""",
-            (message_key, sender, identifier, action, destination, message, now_text, now_text),
+                message_text, status, created_at, updated_at,
+                priority_severity, priority_urgency)
+               VALUES (?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?)""",
+            (message_key, sender, identifier, action, destination, message,
+             now_text, now_text, severity_rank, urgency_rank),
         )
         if cursor.rowcount:
             queued += cursor.rowcount
@@ -87,10 +108,12 @@ def _queue_messages(
                 cursor = connection.execute(
                     """UPDATE outbox
                         SET status='pending', message_text=?, destination=?,
-                            updated_at=?, last_error=NULL
+                            updated_at=?, last_error=NULL,
+                            priority_severity=?, priority_urgency=?
                         WHERE message_key=? AND status='failed'
                           AND last_error=?""",
-                    (message, destination, now_text, message_key, invalidated_error),
+                    (message, destination, now_text, severity_rank, urgency_rank,
+                     message_key, invalidated_error),
                 )
                 queued += cursor.rowcount
     return queued
@@ -191,7 +214,9 @@ class AlertStateStore:
                     created_at TEXT NOT NULL,
                     updated_at TEXT NOT NULL,
                     sent_at TEXT,
-                    last_error TEXT
+                    last_error TEXT,
+                    priority_severity INTEGER NOT NULL DEFAULT 4,
+                    priority_urgency INTEGER NOT NULL DEFAULT 4
                 );
 
                 CREATE INDEX IF NOT EXISTS idx_outbox_pending
@@ -210,6 +235,44 @@ class AlertStateStore:
                 connection.execute(
                     "ALTER TABLE cap_references ADD COLUMN referenced_sent TEXT"
                 )
+            # Dispatch priority columns; backfill pending rows from the stored
+            # CAP payload so an upgrade does not reorder the existing queue
+            # as all-unknown. A corrupt payload keeps the unknown rank.
+            outbox_columns = {
+                row[1] for row in connection.execute("PRAGMA table_info(outbox)")
+            }
+            added_priority = False
+            for column in ("priority_severity", "priority_urgency"):
+                if column not in outbox_columns:
+                    connection.execute(
+                        f"ALTER TABLE outbox ADD COLUMN {column} "
+                        "INTEGER NOT NULL DEFAULT 4"
+                    )
+                    added_priority = True
+            if added_priority:
+                rows = connection.execute(
+                    """SELECT outbox.id, cap_alerts.payload_json
+                       FROM outbox
+                       JOIN cap_alerts
+                         ON cap_alerts.sender = outbox.sender
+                        AND cap_alerts.identifier = outbox.identifier"""
+                ).fetchall()
+                for outbox_id, payload_json in rows:
+                    try:
+                        severity_rank, urgency_rank = _priority_ranks(
+                            json.loads(payload_json)
+                        )
+                    except (TypeError, ValueError):
+                        continue
+                    connection.execute(
+                        "UPDATE outbox SET priority_severity=?, priority_urgency=? "
+                        "WHERE id=?",
+                        (severity_rank, urgency_rank, outbox_id),
+                    )
+            connection.execute(
+                "CREATE INDEX IF NOT EXISTS idx_outbox_dispatch "
+                "ON outbox(status, priority_severity, priority_urgency, created_at, id)"
+            )
 
     def _connect(self) -> sqlite3.Connection:
         connection = sqlite3.connect(
@@ -326,6 +389,7 @@ class AlertStateStore:
             [message_text] if isinstance(message_text, str)
             else list(message_text or ())
         )
+        severity_rank, urgency_rank = _priority_ranks(payload)
 
         with self._transaction() as connection:
             existing = connection.execute(
@@ -354,6 +418,7 @@ class AlertStateStore:
                             connection, sender=sender, identifier=identifier,
                             action=msg_type.lower(), messages=messages,
                             destination=destination, now_text=now_text,
+                            severity_rank=severity_rank, urgency_rank=urgency_rank,
                         )
                         if queued:
                             return "queued"
@@ -371,6 +436,12 @@ class AlertStateStore:
                 comparable_new_payload = dict(payload)
                 comparable_stored_payload.pop("cities", None)
                 comparable_new_payload.pop("cities", None)
+                # Scope is a dissemination decision, not alert content: the
+                # same alert flipping Public<->Private/Restricted is a
+                # transition of the same source alert (pending packets are
+                # invalidated or resurrected below), not a conflict.
+                comparable_stored_payload.pop("scope", None)
+                comparable_new_payload.pop("scope", None)
                 stored_references = {
                     (row[0], row[1])
                     for row in connection.execute(
@@ -388,7 +459,13 @@ class AlertStateStore:
                         for ref_sender, ref_identifier, _ in normalized_references
                     }
                     and existing["sent"] == sent_dt.isoformat()
-                    and existing["expires_at"] == (expires_dt.isoformat() if expires_dt else None)
+                    and (
+                        existing["expires_at"] == (expires_dt.isoformat() if expires_dt else None)
+                        # First seen while inactive, expiry came from another
+                        # info block; the selected block's expiry takes over
+                        # when the alert becomes current.
+                        or existing["lifecycle_state"] == "inactive"
+                    )
                     and (
                         comparable_stored_payload == comparable_new_payload
                         or existing["lifecycle_state"] == "inactive"
@@ -440,6 +517,7 @@ class AlertStateStore:
                         action=msg_type.lower(), messages=messages,
                         destination=destination, now_text=now_text,
                         resurrect_invalidated=was_inactive,
+                        severity_rank=severity_rank, urgency_rank=urgency_rank,
                     )
                     if queued:
                         return "queued"
@@ -550,6 +628,7 @@ class AlertStateStore:
                     connection, sender=sender, identifier=identifier,
                     action=msg_type.lower(), messages=messages,
                     destination=destination, now_text=now_text,
+                    severity_rank=severity_rank, urgency_rank=urgency_rank,
                 )
                 return "queued" if queued else "recorded"
             return "cancelled" if msg_type == "Cancel" else "recorded"
@@ -579,10 +658,16 @@ class AlertStateStore:
             return cursor.rowcount
 
     def claim_next(self) -> dict[str, Any] | None:
-        """Atomically claim the oldest pending message for a transport attempt."""
+        """Atomically claim the next pending message for a transport attempt.
+
+        Order is severity, then urgency, then age (created_at, id), so an
+        Extreme/Immediate alert does not wait behind older Minor packets.
+        """
         with self._transaction() as connection:
             row = connection.execute(
-                "SELECT * FROM outbox WHERE status='pending' ORDER BY created_at, id LIMIT 1"
+                """SELECT * FROM outbox WHERE status='pending'
+                   ORDER BY priority_severity, priority_urgency, created_at, id
+                   LIMIT 1"""
             ).fetchone()
             if row is None:
                 return None

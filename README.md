@@ -87,6 +87,28 @@ mesh-alerts-inmet --period manha --send --tcp-host 192.0.2.10
 
 O endereço acima pertence à faixa reservada para documentação e deve ser substituído pelo endereço real. O canal do INMET será o índice `1` configurado em `inmet.canal`, salvo se `--channel-index` for informado. Antes de habilitar o envio, confirme host, porta, canal e destino. O serviço CAP pode transmitir mensagens reais quando iniciado; o validador regional não transmite.
 
+### Despacho, `sent` e `wantAck`
+
+O despacho CAP envia no máximo `servico.max_mensagens_por_ciclo` mensagens por ciclo (padrão: 5), em ordem de severidade/urgência do CAP e depois idade; o restante aguarda o próximo ciclo. `intervalo_entre_mensagens_segundos` tem piso validado de 5 segundos nos dois fluxos (CAP e INMET).
+
+`wantAck` fica **desligado** no canal público. Portanto, `sent` na fila significa apenas que o pacote foi **aceito pelo nó Meshtastic local via TCP** — não é confirmação de recebimento por nenhum outro nó da malha. Um envio cujo resultado ficou incerto nunca é repetido automaticamente.
+
+Para inspecionar a fila CAP (pendentes e incertos, com idade) sem transmitir:
+
+```bash
+mesh-alerts-service --status
+mesh-alerts-service --resolve-uncertain ID --resolution sent|retry
+```
+
+Para boletins INMET presos em `failed`/`reserved`, sem editar o banco na mão:
+
+```bash
+mesh-alerts-inmet --status
+mesh-alerts-inmet --resolve-bulletin 2026-10-22 manha 3524105 --resolution sent|retry
+```
+
+`--resolution sent` registra a entrega confirmada pelo operador; `retry` libera o boletim para uma nova tentativa no próximo ciclo do agendador.
+
 ## Dados e execução como serviço
 
 O serviço CAP persiste estado e fila de saída em SQLite e grava mensagens preparadas no diretório de saída configurado. Os caminhos padrão estão em `config.yaml`; variáveis de ambiente documentadas em [`deploy/mesh-alerts.env.example`](deploy/mesh-alerts.env.example) podem sobrescrever parâmetros de implantação.

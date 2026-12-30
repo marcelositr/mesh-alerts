@@ -10,7 +10,9 @@ from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 
 from .inmet_config import load_configuration
-from .inmet_scheduler import process_bulletin, get_due_schedule_slot, list_bulletin_status
+from .inmet_scheduler import (
+    process_bulletin, get_due_schedule_slot, list_bulletin_status, resolve_bulletin,
+)
 
 # Spacing between retries of a slot whose forecast preparation failed
 # transiently. Well inside the default 30-minute recovery window, without
@@ -23,24 +25,90 @@ def _slot_completed(counts: dict) -> bool:
     return not counts.get("retryable")
 
 
-def _transport_tcp(host: str, port: int, channel: int, destination: str):
-    """Create a lazy TCP sender; this path is reachable only with --send."""
-    try:
-        from meshtastic.tcp_interface import TCPInterface
-    except ImportError as exc:
-        raise SystemExit(
-            "Para transmitir via TCP, instale o pacote meshtastic no ambiente virtual."
-        ) from exc
+class _ReconnectingTcpSender:
+    """TCP sender that reconnects with backoff instead of dying with the node.
 
-    interface = TCPInterface(hostname=host, portNumber=port)
+    The interface is created lazily on first use (a node down at process
+    start no longer kills ``--loop --send``) and recreated after a failure,
+    with bounded attempts per message. A send that raises after the packet
+    was queued locally could theoretically duplicate on retry; the bound
+    keeps that risk small and explicit, and ``wantAck`` stays disabled, so
+    success still only means accepted by the local node.
+    """
 
-    def send(message: str) -> None:
-        interface.sendText(
-            message, destinationId=destination, wantAck=False, channelIndex=channel
-        )
+    def __init__(
+        self, host: str, port: int, channel: int, destination: str,
+        *, interface_factory=None, sleep=time.sleep, max_attempts: int = 3,
+    ):
+        if max_attempts < 1:
+            raise ValueError("max_attempts deve ser >= 1")
+        self._host = host
+        self._port = port
+        self._channel = channel
+        self._destination = destination
+        self._interface_factory = interface_factory
+        self._sleep = sleep
+        self._max_attempts = max_attempts
+        self._interface = None
 
-    return interface, send
+    def _connect(self):
+        if self._interface is None:
+            factory = self._interface_factory
+            if factory is None:
+                try:
+                    from meshtastic.tcp_interface import TCPInterface
+                except ImportError as exc:
+                    raise SystemExit(
+                        "Para transmitir via TCP, instale o pacote meshtastic "
+                        "no ambiente virtual."
+                    ) from exc
+                factory = TCPInterface
+            self._interface = factory(hostname=self._host, portNumber=self._port)
+        return self._interface
 
+    def _reset(self) -> None:
+        interface, self._interface = self._interface, None
+        if interface is not None:
+            try:
+                interface.close()
+            except Exception:
+                logging.getLogger(__name__).debug(
+                    "Falha ao fechar TCPInterface", exc_info=True
+                )
+
+    def __call__(self, message: str) -> None:
+        last_error: Exception | None = None
+        for attempt in range(1, self._max_attempts + 1):
+            try:
+                self._connect().sendText(
+                    message, destinationId=self._destination,
+                    wantAck=False, channelIndex=self._channel,
+                )
+                return
+            except SystemExit:
+                raise
+            except Exception as exc:
+                last_error = exc
+                self._reset()
+                if attempt < self._max_attempts:
+                    delay = 2 ** (attempt - 1)
+                    logging.getLogger(__name__).warning(
+                        "Falha no transporte TCP (tentativa %s/%s): %s; "
+                        "reconectando em %ss",
+                        attempt, self._max_attempts, exc, delay,
+                    )
+                    self._sleep(delay)
+        assert last_error is not None
+        raise last_error
+
+    def close(self) -> None:
+        self._reset()
+
+
+def _transport_tcp(host: str, port: int, channel: int, destination: str, **kwargs):
+    """Create a reconnecting TCP sender; reachable only with --send."""
+    sender = _ReconnectingTcpSender(host, port, channel, destination, **kwargs)
+    return sender, sender
 
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(
@@ -51,6 +119,16 @@ def main(argv=None) -> int:
     parser.add_argument(
         "--status", action="store_true",
         help="lista registros persistidos para reconciliação manual; não transmite",
+    )
+    parser.add_argument(
+        "--resolve-bulletin", nargs=3,
+        metavar=("DATA", "PERIODO", "CODIGO_IBGE"),
+        help="resolve boletim failed/reserved (DATA AAAA-MM-DD, PERIODO "
+             "manha|tarde|noite) e encerra; exige --resolution, não transmite",
+    )
+    parser.add_argument(
+        "--resolution", choices=("sent", "retry"),
+        help="sent: entrega confirmada pelo operador; retry: libera nova tentativa",
     )
     parser.add_argument(
         "--send", action="store_true",
@@ -80,6 +158,26 @@ def main(argv=None) -> int:
 
     if args.period and args.loop:
         parser.error("--period é para execução pontual; remova --loop")
+    if args.resolution and not args.resolve_bulletin:
+        parser.error("--resolution só pode ser usado com --resolve-bulletin")
+    if args.resolve_bulletin:
+        if not args.resolution:
+            parser.error("--resolution sent|retry é obrigatório com --resolve-bulletin")
+        if args.send or args.period or args.loop or args.status:
+            parser.error(
+                "--resolve-bulletin não pode ser combinado com --send, --period, "
+                "--loop ou --status"
+            )
+        local_date, period, municipality_code = args.resolve_bulletin
+        try:
+            resolved = resolve_bulletin(
+                args.database, local_date, period, municipality_code,
+                resolution=args.resolution,
+            )
+        except ValueError as exc:
+            parser.error(str(exc))
+        print(json.dumps(resolved, ensure_ascii=False, indent=2))
+        return 0
     if args.status:
         if args.send or args.period or args.loop:
             parser.error("--status não pode ser combinado com --send, --period ou --loop")

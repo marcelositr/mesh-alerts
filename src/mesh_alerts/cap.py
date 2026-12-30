@@ -235,6 +235,47 @@ def get_active_alert_entries(
     return active, expired_info_count
 
 
+def find_intersecting_municipalities_in_info(
+    info: ET.Element,
+    boundaries: dict[str, BaseGeometry],
+    municipality_names: dict[str, str],
+) -> tuple[set[str], int]:
+    """Return municipalities matched by one info block, plus its circle count.
+
+    The caller is responsible for checking that the block is current; keeping
+    the match per block lets the service pair a headline with the cities of
+    the same block instead of mixing blocks.
+    """
+    cities: set[str] = set()
+    circle_count = 0
+    for area in info.findall("c:area", XML_NAMESPACES):
+        # CAP area geometry is the union of polygons, circles, and geocodes.
+        # Exact IBGE matches remain useful when the sender supplies no geometry.
+        for geocode in area.findall("c:geocode", XML_NAMESPACES):
+            value_name = geocode.findtext(
+                "c:valueName", default="", namespaces=XML_NAMESPACES
+            ).strip()
+            value = geocode.findtext("c:value", default="", namespaces=XML_NAMESPACES).strip()
+            if value_name.upper() == "IBGE" and value in municipality_names:
+                cities.add(municipality_names[value])
+
+        geometries = []
+        for node in area.findall("c:polygon", XML_NAMESPACES):
+            polygon = parse_cap_polygon(node.text or "")
+            if polygon is not None:
+                geometries.append(polygon)
+        for node in area.findall("c:circle", XML_NAMESPACES):
+            circle_count += 1
+            polygon = parse_cap_circle(node.text or "")
+            if polygon is not None:
+                geometries.append(polygon)
+        for geometry in geometries:
+            for code, boundary in boundaries.items():
+                if geometry.intersects(boundary):
+                    cities.add(municipality_names[code])
+    return cities, circle_count
+
+
 def find_intersecting_municipalities(
     alert: ET.Element,
     boundaries: dict[str, BaseGeometry],
@@ -251,33 +292,12 @@ def find_intersecting_municipalities(
             if reason == "expires expirado":
                 expired_count += 1
             continue
-        for area in info.findall("c:area", XML_NAMESPACES):
-            # CAP area geometry is the union of polygons, circles, and geocodes.
-            # Exact IBGE matches remain useful when the sender supplies no geometry.
-            for geocode in area.findall("c:geocode", XML_NAMESPACES):
-                value_name = geocode.findtext(
-                    "c:valueName", default="", namespaces=XML_NAMESPACES
-                ).strip()
-                value = geocode.findtext("c:value", default="", namespaces=XML_NAMESPACES).strip()
-                if value_name.upper() == "IBGE" and value in municipality_names:
-                    cities.add(municipality_names[value])
-
-            geometries = []
-            for node in area.findall("c:polygon", XML_NAMESPACES):
-                polygon = parse_cap_polygon(node.text or "")
-                if polygon is not None:
-                    geometries.append(polygon)
-            for node in area.findall("c:circle", XML_NAMESPACES):
-                circle_count += 1
-                polygon = parse_cap_circle(node.text or "")
-                if polygon is not None:
-                    geometries.append(polygon)
-            for geometry in geometries:
-                for code, boundary in boundaries.items():
-                    if geometry.intersects(boundary):
-                        cities.add(municipality_names[code])
+        matched, circles = find_intersecting_municipalities_in_info(
+            info, boundaries, municipality_names
+        )
+        cities.update(matched)
+        circle_count += circles
     return cities, expired_count, circle_count
-
 
 NS = XML_NAMESPACES
 parse_cap_datetime = parse_cap_timestamp
@@ -289,3 +309,4 @@ references_to_records = parse_reference_records
 alert_key = get_alert_key
 active_alert_entries = get_active_alert_entries
 intersecting_municipalities = find_intersecting_municipalities
+intersecting_municipalities_in_info = find_intersecting_municipalities_in_info

@@ -31,7 +31,10 @@ DEFAULTS: dict[str, Any] = {
         "tentativas_feed": 3,
         "tentativas_malha_ibge": 2,
         "limite_mensagem_caracteres": 220,
-        "intervalo_entre_mensagens_segundos": 3,
+        "intervalo_entre_mensagens_segundos": 5,
+        "max_mensagens_por_ciclo": 5,
+        "renovacao_malha_ibge_dias": 30,
+        "idade_maxima_cache_malha_dias": 90,
     },
     "fontes": {
         "feed_cap": "https://idapfile.mdr.gov.br/idap/api/rss/cap",
@@ -44,7 +47,7 @@ DEFAULTS: dict[str, Any] = {
         "timeout_segundos": 30,
         "janela_recuperacao_minutos": 30,
         "horarios": {"06:00": "manha", "12:00": "tarde", "18:00": "noite"},
-        "intervalo_entre_mensagens_segundos": 3,
+        "intervalo_entre_mensagens_segundos": 5,
         "intervalo_entre_municipios_segundos": 30,
     },
 }
@@ -141,13 +144,31 @@ def load_config(path: str | Path = DEFAULT_CONFIG_PATH) -> dict[str, Any]:
 
     service = config["servico"]
     service["intervalo_segundos"] = _positive_int(service.get("intervalo_segundos"), "servico.intervalo_segundos", 10)
+    # Floor of 5s: flooding the LoRa mesh must not be one typo away.
     service["intervalo_entre_mensagens_segundos"] = _positive_int(
         service.get("intervalo_entre_mensagens_segundos"),
         "servico.intervalo_entre_mensagens_segundos",
-        minimum=0,
+        minimum=5,
+    )
+    service["max_mensagens_por_ciclo"] = _positive_int(
+        service.get("max_mensagens_por_ciclo"),
+        "servico.max_mensagens_por_ciclo",
     )
     for key in ("timeout_http_segundos", "tentativas_feed", "tentativas_malha_ibge"):
         service[key] = _positive_int(service.get(key), f"servico.{key}")
+    service["renovacao_malha_ibge_dias"] = _positive_int(
+        service.get("renovacao_malha_ibge_dias"),
+        "servico.renovacao_malha_ibge_dias",
+    )
+    service["idade_maxima_cache_malha_dias"] = _positive_int(
+        service.get("idade_maxima_cache_malha_dias"),
+        "servico.idade_maxima_cache_malha_dias",
+    )
+    if service["idade_maxima_cache_malha_dias"] < service["renovacao_malha_ibge_dias"]:
+        raise ConfigError(
+            "'servico.idade_maxima_cache_malha_dias' deve ser maior ou igual a "
+            "'servico.renovacao_malha_ibge_dias'."
+        )
     service["limite_mensagem_caracteres"] = _positive_int(
         service.get("limite_mensagem_caracteres"), "servico.limite_mensagem_caracteres", 50
     )
@@ -191,12 +212,16 @@ def load_config(path: str | Path = DEFAULT_CONFIG_PATH) -> dict[str, Any]:
     )
     for key in (
         "janela_recuperacao_minutos",
-        "intervalo_entre_mensagens_segundos",
         "intervalo_entre_municipios_segundos",
     ):
         inmet[key] = _positive_int(
             inmet.get(key), f"inmet.{key}", minimum=0
         )
+    inmet["intervalo_entre_mensagens_segundos"] = _positive_int(
+        inmet.get("intervalo_entre_mensagens_segundos"),
+        "inmet.intervalo_entre_mensagens_segundos",
+        minimum=5,
+    )
 
     schedule = inmet.get("horarios")
     if not isinstance(schedule, dict) or not schedule:

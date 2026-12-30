@@ -16,7 +16,7 @@ class ConfigurationTests(unittest.TestCase):
         self.assertEqual(config["meshtastic"]["porta"], 4403)
         self.assertEqual(config["meshtastic"]["canal"], 2)
         self.assertEqual(config["inmet"]["canal"], 1)
-        self.assertEqual(config["servico"]["intervalo_entre_mensagens_segundos"], 3)
+        self.assertEqual(config["servico"]["intervalo_entre_mensagens_segundos"], 5)
 
     def test_missing_file_has_actionable_error(self):
         with self.assertRaisesRegex(ConfigError, "não encontrado"):
@@ -48,6 +48,46 @@ class ConfigurationTests(unittest.TestCase):
                 "servico": {"intervalo_segundos": 1}
             }), encoding="utf-8")
             with self.assertRaisesRegex(ConfigError, ">= 10"):
+                load_config(path)
+
+    def test_message_interval_below_five_seconds_is_rejected(self):
+        for section in ("servico", "inmet"):
+            for value in (0, 4):
+                with self.subTest(section=section, value=value), \
+                        tempfile.TemporaryDirectory() as directory:
+                    path = Path(directory) / "config.yaml"
+                    path.write_text(yaml.safe_dump({
+                        section: {"intervalo_entre_mensagens_segundos": value}
+                    }), encoding="utf-8")
+                    with self.assertRaisesRegex(
+                        ConfigError, f"{section}.intervalo_entre_mensagens_segundos"
+                    ):
+                        load_config(path)
+
+    def test_max_messages_per_cycle_defaults_to_five_and_must_be_positive(self):
+        config = load_config("config.yaml")
+        self.assertEqual(config["servico"]["max_mensagens_por_ciclo"], 5)
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "config.yaml"
+            path.write_text(yaml.safe_dump({
+                "servico": {"max_mensagens_por_ciclo": 0}
+            }), encoding="utf-8")
+            with self.assertRaisesRegex(ConfigError, "max_mensagens_por_ciclo"):
+                load_config(path)
+
+    def test_boundary_renewal_and_cache_age_defaults_and_validation(self):
+        config = load_config("config.yaml")
+        self.assertEqual(config["servico"]["renovacao_malha_ibge_dias"], 30)
+        self.assertEqual(config["servico"]["idade_maxima_cache_malha_dias"], 90)
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "config.yaml"
+            path.write_text(yaml.safe_dump({
+                "servico": {
+                    "renovacao_malha_ibge_dias": 30,
+                    "idade_maxima_cache_malha_dias": 10,
+                }
+            }), encoding="utf-8")
+            with self.assertRaisesRegex(ConfigError, "idade_maxima_cache_malha_dias"):
                 load_config(path)
 
     def test_negative_cap_message_interval_is_rejected(self):

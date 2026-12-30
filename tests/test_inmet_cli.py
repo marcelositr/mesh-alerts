@@ -1,7 +1,7 @@
 import unittest
 from unittest.mock import Mock, patch
 
-from mesh_alerts.inmet_cli import _slot_completed, main
+from mesh_alerts.inmet_cli import _slot_completed, _transport_tcp, main
 
 
 class InmetCliChannelTests(unittest.TestCase):
@@ -79,12 +79,131 @@ class InmetCliChannelTests(unittest.TestCase):
         self.assertIn('"failed"', output.call_args.args[0])
         self.assertIn("transport unavailable", output.call_args.args[0])
 
+    def test_resolve_bulletin_cli_does_not_load_config_or_open_radio(self):
+        resolved = {
+            "local_date": "2026-10-22", "period": "manha",
+            "municipality_code": "3503000", "resolution": "retry",
+            "status": "retry",
+        }
+        with (
+            patch("mesh_alerts.inmet_cli.resolve_bulletin", return_value=resolved) as resolve,
+            patch("mesh_alerts.inmet_cli.load_configuration") as load_config,
+            patch("mesh_alerts.inmet_cli._transport_tcp") as transport,
+            patch("builtins.print") as output,
+        ):
+            result = main([
+                "--database", "state.sqlite3",
+                "--resolve-bulletin", "2026-10-22", "manha", "3503000",
+                "--resolution", "retry",
+            ])
+        self.assertEqual(result, 0)
+        resolve.assert_called_once_with(
+            "state.sqlite3", "2026-10-22", "manha", "3503000", resolution="retry",
+        )
+        load_config.assert_not_called()
+        transport.assert_not_called()
+        self.assertIn('"retry"', output.call_args.args[0])
+
+    def test_resolve_bulletin_requires_resolution(self):
+        with self.assertRaises(SystemExit):
+            main(["--resolve-bulletin", "2026-10-22", "manha", "3503000"])
+
     def test_slot_with_retryable_failure_is_not_completed(self):
         # The loop must keep the slot open for a retry inside the recovery
         # window instead of marking it done after a transient failure.
         self.assertFalse(_slot_completed({"unavailable": 2, "retryable": 2}))
         self.assertTrue(_slot_completed({"sent": 2, "retryable": 0}))
         self.assertTrue(_slot_completed({"prepared": 0}))
+
+
+class ReconnectingTransportTests(unittest.TestCase):
+    def test_node_dropping_and_returning_receives_the_message(self):
+        created = []
+
+        class FakeInterface:
+            def __init__(self, fail):
+                self.fail = fail
+                self.messages = []
+                self.closed = False
+
+            def sendText(self, message, **kwargs):
+                if self.fail:
+                    raise OSError("node dropped")
+                self.messages.append((message, kwargs))
+
+            def close(self):
+                self.closed = True
+
+        def factory(**kwargs):
+            interface = FakeInterface(fail=not created)
+            created.append(interface)
+            return interface
+
+        delays = []
+        sender, send = _transport_tcp(
+            "radio.local", 4403, 1, "^all",
+            interface_factory=factory, sleep=delays.append,
+        )
+        send("boletim")
+        self.assertEqual(len(created), 2)
+        self.assertTrue(created[0].closed)
+        self.assertEqual(created[1].messages[0][0], "boletim")
+        self.assertFalse(created[1].messages[0][1]["wantAck"])
+        self.assertEqual(delays, [1])
+        sender.close()
+        self.assertTrue(created[1].closed)
+
+    def test_node_down_at_first_connect_is_retried_with_backoff(self):
+        attempts = []
+
+        class FakeInterface:
+            def sendText(self, message, **kwargs):
+                attempts.append(message)
+
+            def close(self):
+                pass
+
+        def factory(**kwargs):
+            if not attempts:
+                attempts.append("connect-failed")
+                raise OSError("connection refused")
+            return FakeInterface()
+
+        delays = []
+        _sender, send = _transport_tcp(
+            "radio.local", 4403, 1, "^all",
+            interface_factory=factory, sleep=delays.append,
+        )
+        send("boletim")
+        self.assertEqual(attempts, ["connect-failed", "boletim"])
+        self.assertEqual(delays, [1])
+
+    def test_exhausted_attempts_raise_and_next_call_starts_fresh(self):
+        state = {"down": True, "created": 0}
+
+        class FakeInterface:
+            def sendText(self, message, **kwargs):
+                if state["down"]:
+                    raise OSError("node down")
+
+            def close(self):
+                pass
+
+        def factory(**kwargs):
+            state["created"] += 1
+            return FakeInterface()
+
+        delays = []
+        _sender, send = _transport_tcp(
+            "radio.local", 4403, 1, "^all",
+            interface_factory=factory, sleep=delays.append,
+        )
+        with self.assertRaisesRegex(OSError, "node down"):
+            send("boletim")
+        self.assertEqual(delays, [1, 2])
+        state["down"] = False
+        send("boletim")
+        self.assertEqual(state["created"], 4)
 
 
 if __name__ == "__main__":

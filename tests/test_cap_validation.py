@@ -10,17 +10,18 @@ from unittest.mock import patch
 
 from shapely.geometry import box
 
+from mesh_alerts.config import load_config, municipality_map
 from mesh_alerts.region import (
-    carregar_feed as load_cap_feed,
-    carregar_limites as load_municipal_boundaries,
-    carregar_limites_com_cache as load_municipal_boundaries_with_cache,
-    carregar_limites_de_arquivo as load_municipal_boundaries_from_file,
-    avisos_metadados_geograficos as diagnose_geographic_metadata,
-    avisos_poligonos_invalidos as diagnose_invalid_polygons,
-    baixar_com_retentativas,
     _decompress_gzip_limited,
+    download_with_retries,
+    geographic_metadata_warnings as diagnose_geographic_metadata,
+    invalid_polygon_warnings as diagnose_invalid_polygons,
+    load_cap_feed,
+    load_municipal_boundaries,
+    load_municipal_boundaries_from_file,
+    load_municipal_boundaries_with_cache,
+    municipal_boundaries_from_geojson,
 )
-from mesh_alerts.boundaries import MUNICIPALITIES, load_municipal_boundaries_from_geojson
 
 from mesh_alerts.cap import (
     get_active_alert_entries,
@@ -31,6 +32,10 @@ from mesh_alerts.cap import (
     parse_cap_polygon,
     parse_reference_keys,
 )
+
+# The configured municipalities (production path), not a hardcoded copy:
+# boundaries.py was removed in the 2026-12-30 audit (M3).
+MUNICIPALITIES = municipality_map(load_config("config.yaml"))
 
 XML_NAMESPACES = {"c": "urn:oasis:names:tc:emergency:cap:1.2"}
 
@@ -45,8 +50,8 @@ class CapValidationTests(unittest.TestCase):
                 response = open_url.return_value.__enter__.return_value
                 response.read.return_value = b"x" * 11
                 with self.assertRaisesRegex(ValueError, "excede o limite"):
-                    baixar_com_retentativas(
-                        object(), "feed de teste", tentativas=1, timeout=1
+                    download_with_retries(
+                        object(), "feed de teste", attempts=1, timeout=1
                     )
                 response.read.assert_called_once_with(11)
 
@@ -61,7 +66,7 @@ class CapValidationTests(unittest.TestCase):
             root = load_cap_feed(
                 feed_url="https://example.test/cap",
                 timeout=1,
-                tentativas=1,
+                attempts=1,
             )
 
         self.assertEqual(root.tag, "{http://www.w3.org/2005/Atom}feed")
@@ -112,14 +117,14 @@ class CapValidationTests(unittest.TestCase):
         municipalities = {"3524105": "Ituverava"}
         with patch("mesh_alerts.region.MAX_DECOMPRESSED_BYTES", 10):
             with patch(
-                "mesh_alerts.region.baixar_com_retentativas",
+                "mesh_alerts.region.download_with_retries",
                 return_value=compressed,
             ):
                 with self.assertRaisesRegex(ValueError, "excede o limite"):
                     load_municipal_boundaries(
                         municipalities,
                         "https://example.test/malhas/municipio",
-                        tentativas=1,
+                        attempts=1,
                     )
 
     def test_warns_when_cap_polygon_is_invalid_before_repair(self):
@@ -184,14 +189,14 @@ class CapValidationTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             cache_path = Path(directory) / "ibge-boundaries.geojson"
             with patch(
-                "mesh_alerts.region.baixar_com_retentativas",
+                "mesh_alerts.region.download_with_retries",
                 return_value=payload,
             ) as download:
                 boundaries = load_municipal_boundaries(
                     municipalities,
                     "https://servicodados.ibge.gov.br/api/v3/malhas/municipios",
                     timeout=5,
-                    tentativas=1,
+                    attempts=1,
                     cache_path=cache_path,
                 )
             cached_boundaries = load_municipal_boundaries_from_file(
@@ -210,7 +215,7 @@ class CapValidationTests(unittest.TestCase):
         fixture = Path(__file__).parent / "fixtures" / "ibge-sp-municipios-api.geojson"
         municipalities = {code: f"Municipality {code}" for code in MUNICIPALITIES}
         with patch(
-            "mesh_alerts.region.carregar_limites",
+            "mesh_alerts.region.load_municipal_boundaries",
             side_effect=RuntimeError("IBGE timeout"),
         ):
             boundaries, used_cache, cache_reason = load_municipal_boundaries_with_cache(
@@ -218,7 +223,7 @@ class CapValidationTests(unittest.TestCase):
                 "https://servicodados.ibge.gov.br/api/v3/malhas/municipios",
                 fixture,
                 timeout=1,
-                tentativas=1,
+                attempts=1,
             )
 
         self.assertTrue(used_cache)
@@ -235,7 +240,7 @@ class CapValidationTests(unittest.TestCase):
             expired_timestamp = time.time() - 100 * 24 * 60 * 60
             os.utime(cache_path, (expired_timestamp, expired_timestamp))
             with patch(
-                "mesh_alerts.region.carregar_limites",
+                "mesh_alerts.region.load_municipal_boundaries",
                 side_effect=RuntimeError("IBGE timeout"),
             ):
                 with self.assertRaisesRegex(RuntimeError, "idade máxima de 90 dias"):
@@ -244,7 +249,7 @@ class CapValidationTests(unittest.TestCase):
                         "https://servicodados.ibge.gov.br/api/v3/malhas/municipios",
                         cache_path,
                         timeout=1,
-                        tentativas=1,
+                        attempts=1,
                     )
 
     def test_local_ibge_boundary_fixture_loads_without_network_access(self):
@@ -258,7 +263,7 @@ class CapValidationTests(unittest.TestCase):
     def test_ibge_reference_fixture_contains_exact_six_municipalities(self):
         fixture = Path(__file__).parent / "fixtures" / "ibge-sp-municipios-api.geojson"
         geojson = json.loads(fixture.read_text(encoding="utf-8"))
-        boundaries = load_municipal_boundaries_from_geojson(geojson)
+        boundaries = municipal_boundaries_from_geojson(geojson, MUNICIPALITIES)
         self.assertEqual(set(boundaries), set(MUNICIPALITIES))
         self.assertEqual(
             sum(1 for feature in geojson["features"]
@@ -287,13 +292,13 @@ class CapValidationTests(unittest.TestCase):
                 for code in MUNICIPALITIES
             ],
         }
-        boundaries = load_municipal_boundaries_from_geojson(geojson)
+        boundaries = municipal_boundaries_from_geojson(geojson, MUNICIPALITIES)
         self.assertEqual(set(boundaries), set(MUNICIPALITIES))
         self.assertTrue(all(boundary.is_valid for boundary in boundaries.values()))
 
     def test_ibge_geojson_rejects_non_feature_collection(self):
         with self.assertRaisesRegex(RuntimeError, "FeatureCollection"):
-            load_municipal_boundaries_from_geojson({"type": "Feature", "features": []})
+            municipal_boundaries_from_geojson({"type": "Feature", "features": []}, MUNICIPALITIES)
 
     def test_ibge_geojson_rejects_malformed_target_geometry(self):
         geojson = {
@@ -305,12 +310,12 @@ class CapValidationTests(unittest.TestCase):
             }],
         }
         with self.assertRaisesRegex(RuntimeError, "Geometria inválida"):
-            load_municipal_boundaries_from_geojson(geojson)
+            municipal_boundaries_from_geojson(geojson, MUNICIPALITIES)
 
     def test_ibge_geojson_rejects_incomplete_municipality_set(self):
         geojson = {"type": "FeatureCollection", "features": []}
         with self.assertRaisesRegex(RuntimeError, "Malha municipal incompleta"):
-            load_municipal_boundaries_from_geojson(geojson)
+            municipal_boundaries_from_geojson(geojson, MUNICIPALITIES)
 
     def test_ibge_geojson_rejects_invalid_target_geometry(self):
         geojson = {
@@ -322,7 +327,7 @@ class CapValidationTests(unittest.TestCase):
             }],
         }
         with self.assertRaisesRegex(RuntimeError, "Geometria ausente"):
-            load_municipal_boundaries_from_geojson(geojson)
+            municipal_boundaries_from_geojson(geojson, MUNICIPALITIES)
 
     def test_parse_cap_timestamp_normalizes_utc(self):
         parsed = parse_cap_timestamp("2026-10-22T15:00:00-03:00")

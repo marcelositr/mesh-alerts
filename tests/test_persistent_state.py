@@ -328,11 +328,13 @@ class AlertStateStoreTests(unittest.TestCase):
             matches_region=False,
             message_text=None,
         )
-        # Simulate a database created before referenced_sent existed.
+        # Simulate a database created before referenced_sent existed:
+        # old shape and user_version=0 (pre-versioning).
         with sqlite3.connect(self.db_path) as connection:
             connection.execute(
                 "ALTER TABLE cap_references DROP COLUMN referenced_sent"
             )
+            connection.execute("PRAGMA user_version=0")
         reopened = AlertStateStore(self.db_path)
         result = reopened.process_cap_alert(
             sender="civil.defesa@example.gov.br",
@@ -346,6 +348,199 @@ class AlertStateStoreTests(unittest.TestCase):
         )
         self.assertEqual(result, "cancelled")
         self.assertEqual(reopened.list_outbox(), [])
+
+    def test_fresh_database_is_stamped_with_current_schema_version(self):
+        from mesh_alerts.state import SCHEMA_VERSION
+
+        with sqlite3.connect(self.db_path) as connection:
+            version = connection.execute("PRAGMA user_version").fetchone()[0]
+        self.assertEqual(version, SCHEMA_VERSION)
+
+    def test_old_format_database_migrates_without_losing_rows(self):
+        # Build a pre-versioning database by hand: no referenced_sent, no
+        # priority columns, user_version=0, with live rows in every table.
+        legacy_path = Path(self.tempdir.name) / "legacy.sqlite3"
+        with sqlite3.connect(legacy_path) as connection:
+            connection.executescript(
+                """
+                CREATE TABLE cap_alerts (
+                    sender TEXT NOT NULL, identifier TEXT NOT NULL,
+                    sent TEXT NOT NULL, msg_type TEXT NOT NULL,
+                    content_hash TEXT NOT NULL, payload_json TEXT NOT NULL,
+                    expires_at TEXT, matches_region INTEGER NOT NULL,
+                    active INTEGER NOT NULL, lifecycle_state TEXT NOT NULL,
+                    received_at TEXT NOT NULL,
+                    PRIMARY KEY (sender, identifier)
+                );
+                CREATE TABLE cap_references (
+                    alert_sender TEXT NOT NULL, alert_identifier TEXT NOT NULL,
+                    referenced_sender TEXT NOT NULL,
+                    referenced_identifier TEXT NOT NULL,
+                    PRIMARY KEY (alert_sender, alert_identifier,
+                                 referenced_sender, referenced_identifier)
+                );
+                CREATE TABLE outbox (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    message_key TEXT NOT NULL UNIQUE, sender TEXT NOT NULL,
+                    identifier TEXT NOT NULL, action TEXT NOT NULL,
+                    destination TEXT NOT NULL, message_text TEXT NOT NULL,
+                    status TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0,
+                    created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
+                    sent_at TEXT, last_error TEXT
+                );
+                """
+            )
+            connection.execute(
+                "INSERT INTO cap_alerts VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                ("civil.defesa@example.gov.br", "alert-001", SENT, "Alert",
+                 "hash", '{"severity": "Severe", "urgency": "Immediate"}',
+                 EXPIRES, 1, 1, "active", NOW.isoformat()),
+            )
+            connection.execute(
+                "INSERT INTO cap_references VALUES (?,?,?,?)",
+                ("civil.defesa@example.gov.br", "cancel-001",
+                 "civil.defesa@example.gov.br", "alert-001"),
+            )
+            connection.execute(
+                "INSERT INTO outbox (message_key, sender, identifier, action,"
+                " destination, message_text, status, created_at, updated_at)"
+                " VALUES (?,?,?,?,?,?,?,?,?)",
+                ("key-1", "civil.defesa@example.gov.br", "alert-001", "alert",
+                 "^all", "ALERTA: teste", "pending",
+                 NOW.isoformat(), NOW.isoformat()),
+            )
+            connection.commit()
+
+        migrated = AlertStateStore(legacy_path)
+        with sqlite3.connect(legacy_path) as connection:
+            self.assertEqual(
+                connection.execute("PRAGMA user_version").fetchone()[0], 2
+            )
+            reference_columns = {
+                row[1] for row in connection.execute(
+                    "PRAGMA table_info(cap_references)"
+                )
+            }
+            outbox_columns = {
+                row[1] for row in connection.execute("PRAGMA table_info(outbox)")
+            }
+        self.assertIn("referenced_sent", reference_columns)
+        self.assertTrue(
+            {"priority_severity", "priority_urgency"} <= outbox_columns
+        )
+        # Rows survive; priority is backfilled from the stored payload
+        # (Severe=1, Immediate=0), not left as unknown.
+        self.assertIsNotNone(
+            migrated.get_alert("civil.defesa@example.gov.br", "alert-001")
+        )
+        pending = migrated.list_outbox(status="pending")
+        self.assertEqual(len(pending), 1)
+        self.assertEqual(pending[0]["priority_severity"], 1)
+        self.assertEqual(pending[0]["priority_urgency"], 0)
+        # Reopening is a no-op migration.
+        AlertStateStore(legacy_path)
+
+    def test_newer_schema_version_is_rejected_instead_of_corrupted(self):
+        with sqlite3.connect(self.db_path) as connection:
+            connection.execute("PRAGMA user_version=99")
+        with self.assertRaisesRegex(ValueError, "newer"):
+            AlertStateStore(self.db_path)
+
+    def test_every_connection_uses_synchronous_full(self):
+        # PRAGMA synchronous: 2 == FULL. Checked on a fresh per-operation
+        # connection, not only the initialization one.
+        connection = self.store._connect()
+        try:
+            value = connection.execute("PRAGMA synchronous").fetchone()[0]
+        finally:
+            connection.close()
+        self.assertEqual(value, 2)
+
+    def test_retention_purges_old_payloads_but_preserves_dedup(self):
+        old = NOW - timedelta(days=120)
+        self.assertEqual(
+            self.add_alert(now=old, sent="2026-06-24T11:00:00Z",
+                           expires_at="2026-06-24T11:30:00Z"),
+            "expired",
+        )
+        # A finished outbox item and a pending one, both old.
+        self.add_alert(identifier="alert-002", now=old,
+                       sent="2026-06-24T11:00:00Z")
+        claimed = self.store.claim_next()
+        self.store.mark_sent(claimed["id"])
+        with sqlite3.connect(self.db_path) as connection:
+            connection.execute(
+                "UPDATE outbox SET updated_at=? WHERE id=?",
+                (old.isoformat(), claimed["id"]),
+            )
+            connection.execute(
+                "UPDATE cap_alerts SET active=0 WHERE identifier='alert-002'"
+            )
+            connection.commit()
+
+        purged = self.store.purge_expired_payloads(now=NOW)
+        self.assertEqual(purged, {"cap_alerts": 2, "outbox": 1})
+
+        alert = self.store.get_alert(
+            "civil.defesa@example.gov.br", "alert-002"
+        )
+        self.assertEqual(alert["payload_json"], "{}")
+        self.assertTrue(alert["content_hash"])
+        sent = self.store.list_outbox(status="sent")
+        self.assertEqual(sent[0]["message_text"], "")
+        self.assertTrue(sent[0]["message_key"])
+        # Dedup survives: reprocessing the old alert does not re-enqueue.
+        self.assertEqual(
+            self.add_alert(identifier="alert-002", now=NOW,
+                           sent="2026-06-24T11:00:00Z"),
+            "duplicate",
+        )
+        self.assertEqual(self.store.list_outbox(status="pending"), [])
+
+    def test_retention_keeps_recent_and_unfinished_items(self):
+        self.add_alert()
+        purged = self.store.purge_expired_payloads(
+            now=NOW + timedelta(days=30)
+        )
+        self.assertEqual(purged, {"cap_alerts": 0, "outbox": 0})
+        pending = self.store.list_outbox(status="pending")
+        self.assertEqual(pending[0]["message_text"], "ALERTA: teste")
+        # Even past the retention window, a pending item is never purged.
+        purged = self.store.purge_expired_payloads(
+            now=NOW + timedelta(days=365)
+        )
+        self.assertEqual(purged["outbox"], 0)
+        self.assertEqual(
+            self.store.list_outbox(status="pending")[0]["message_text"],
+            "ALERTA: teste",
+        )
+
+    def test_retention_days_is_configurable_and_validated(self):
+        store = AlertStateStore(
+            Path(self.tempdir.name) / "short.sqlite3", retention_days=7
+        )
+        self.assertEqual(store.retention_days, 7)
+        with self.assertRaisesRegex(ValueError, "retention_days"):
+            AlertStateStore(self.db_path, retention_days=0)
+
+    def test_list_outbox_limit_and_offset_paginate(self):
+        for index in range(5):
+            self.add_alert(identifier=f"alert-{index:03d}",
+                           message_text=f"msg {index}")
+        page_one = self.store.list_outbox(limit=2)
+        page_two = self.store.list_outbox(limit=2, offset=2)
+        page_three = self.store.list_outbox(limit=2, offset=4)
+        self.assertEqual(
+            [item["identifier"] for item in page_one + page_two + page_three],
+            [f"alert-{index:03d}" for index in range(5)],
+        )
+        self.assertEqual(
+            len(self.store.list_outbox(status="pending", limit=1)), 1
+        )
+        with self.assertRaisesRegex(ValueError, "limit"):
+            self.store.list_outbox(limit=0)
+        with self.assertRaisesRegex(ValueError, "offset"):
+            self.store.list_outbox(offset=-1)
 
 
 if __name__ == "__main__":

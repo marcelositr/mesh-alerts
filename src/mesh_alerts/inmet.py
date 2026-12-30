@@ -10,11 +10,12 @@ from datetime import date, datetime
 from typing import Any
 from zoneinfo import ZoneInfo
 
-from .inmet_config import load_configuration
+from . import __version__
+from .config import load_config
 from .message_text import truncate_message
 
 PERIOD_LABELS = {"manha": "MANHÃ", "tarde": "TARDE", "noite": "NOITE"}
-USER_AGENT = "mesh-alerts/0.1"
+USER_AGENT = f"mesh-alerts/{__version__}"
 MAX_HTTP_RESPONSE_BYTES = 16 * 1024 * 1024
 WIND_INTENSITY_LABELS = {
     "fracos": "fraco",
@@ -39,7 +40,7 @@ def get_local_date(config: dict[str, Any], now: datetime | None = None) -> date:
 
 def fetch_forecast(ibge_code: str, config: dict[str, Any] | None = None) -> dict[str, Any]:
     """Retrieve the official INMET forecast for a municipality."""
-    config = config or load_configuration()
+    config = config or load_config()
     inmet = config["inmet"]
     base_url = str(inmet.get("previsao_url", "")).rstrip("/")
     if not base_url:
@@ -143,7 +144,7 @@ def build_municipal_bulletin(
     now: datetime | None = None,
 ) -> str:
     """Retrieve and format today's forecast for a municipality and period."""
-    config = config or load_configuration()
+    config = config or load_config()
     selected_date = forecast_date or get_local_date(config, now)
     code = str(municipality["codigo_ibge"])
     data = fetch_forecast(code, config)

@@ -15,18 +15,28 @@ import time
 import xml.etree.ElementTree as ET
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from typing import TYPE_CHECKING, Any, Callable
 
 from .cap import (
     NS, active_alert_entries, alert_key, info_is_current,
     intersecting_municipalities_in_info, parse_cap_datetime, references_to_records,
 )
-from .config import ConfigError, load_config, municipality_map
+from .config import ConfigError, load_config, municipality_map, municipality_ufs
 from .message_text import MAX_MESSAGE_BYTES, truncate_message
 from .state import AlertStateStore
-from .region import carregar_feed, carregar_limites, carregar_limites_com_cache
+from .region import load_cap_feed, load_municipal_boundaries, load_municipal_boundaries_with_cache
 
 
 LOG = logging.getLogger("mesh-alerts")
+
+if TYPE_CHECKING:
+    from shapely.geometry.base import BaseGeometry
+
+    MunicipalBoundaries = dict[str, BaseGeometry]
+    # (boundaries, loaded_at, warning_or_None)
+    BoundaryLoader = Callable[
+        [datetime], "tuple[MunicipalBoundaries, datetime, str | None]"
+    ]
 
 
 def _text(element: ET.Element, path: str, default: str = "") -> str:
@@ -120,13 +130,16 @@ def _select_info(
 
 def _make_messages(
     cities: list[str], info: ET.Element,
-    limit: int = MAX_MESSAGE_BYTES, region_uf: str = "",
+    limit: int = MAX_MESSAGE_BYTES,
+    municipality_ufs: dict[str, str] | None = None,
 ) -> list[str]:
     """Build separate identity, headline, classification, and optional guidance messages.
 
     ``limit`` is a UTF-8 byte budget per packet, not a character count.
     ``info`` is the single selected CAP info block; ``cities`` must be the
-    municipalities matched by that same block.
+    municipalities matched by that same block. Each city label carries
+    that municipality's own UF (multi-UF regions), never a single region
+    UF applied to every city.
     """
     headline = _text(info, "c:headline") or _text(info, "c:event") or "Alerta da Defesa Civil"
     severity, urgency, certainty = (
@@ -140,7 +153,11 @@ def _make_messages(
     if headline.casefold().startswith(prefix.casefold()):
         headline = headline[len(prefix):].lstrip()
 
-    labels = [f"{city.upper()}/{region_uf.upper()}" if region_uf else city.upper() for city in cities]
+    ufs = municipality_ufs or {}
+    labels = [
+        f"{city.upper()}/{ufs[city].upper()}" if ufs.get(city) else city.upper()
+        for city in cities
+    ]
     messages = [
         truncate_message(f"MESH ALERTS | {', '.join(labels)}", limit),
         truncate_message(headline, limit),
@@ -179,8 +196,9 @@ def _rejection_reason(exc: Exception) -> str:
 
 def _process_one_alert(
     entry: ET.Element, alert: ET.Element, key: tuple[str, str],
-    store: AlertStateStore, boundaries, now: datetime, destination: str,
-    municipalities: dict[str, str], message_limit: int, region_uf: str,
+    store: AlertStateStore, boundaries: MunicipalBoundaries, now: datetime,
+    destination: str, municipalities: dict[str, str], message_limit: int,
+    municipality_ufs_map: dict[str, str],
     active_keys: set[tuple[str, str]],
 ) -> tuple[str, str | list[str] | None, str]:
     """Process a single CAP alert; the caller isolates failures per alert.
@@ -243,7 +261,7 @@ def _process_one_alert(
     }
     message: str | list[str] | None = None
     if msg_type in {"Alert", "Update"} and matches_region and is_public and selected is not None:
-        message = _make_messages(cities, selected, message_limit, region_uf)
+        message = _make_messages(cities, selected, message_limit, municipality_ufs_map)
     # CAP Cancel messages update internal lifecycle state and invalidate pending
     # notifications, but intentionally do not generate a Meshtastic broadcast.
     result = store.process_cap_alert(
@@ -256,9 +274,11 @@ def _process_one_alert(
 
 
 def process_feed(
-    root: ET.Element, store: AlertStateStore, boundaries, now: datetime,
-    output_dir: Path, destination: str, municipalities: dict[str, str] | None = None,
-    message_limit: int = MAX_MESSAGE_BYTES, region_uf: str = "",
+    root: ET.Element, store: AlertStateStore, boundaries: MunicipalBoundaries,
+    now: datetime, output_dir: Path, destination: str,
+    municipalities: dict[str, str] | None = None,
+    message_limit: int = MAX_MESSAGE_BYTES,
+    municipality_ufs_map: dict[str, str] | None = None,
 ) -> dict[str, int]:
     """Process one feed cycle, isolating failures to the offending alert.
 
@@ -307,7 +327,8 @@ def process_feed(
         try:
             result, message, scope = _process_one_alert(
                 entry, alert, key, store, boundaries, now, destination,
-                municipalities, message_limit, region_uf, active_keys,
+                municipalities, message_limit, municipality_ufs_map or {},
+                active_keys,
             )
         except Exception as exc:
             # One bad alert must not poison the cycle: record why it was
@@ -360,8 +381,8 @@ def dispatch_pending(
     interval_seconds: int = MIN_MESSAGE_INTERVAL_SECONDS,
     *,
     max_messages_per_cycle: int = DEFAULT_MAX_MESSAGES_PER_CYCLE,
-    sleep=None,
-    interface_factory=None,
+    sleep: Callable[[float], None] | None = None,
+    interface_factory: Callable[..., Any] | None = None,
 ) -> int:
     """Send at most ``max_messages_per_cycle`` queued packets, in priority order.
 
@@ -380,7 +401,7 @@ def dispatch_pending(
         or max_messages_per_cycle < 1
     ):
         raise ValueError("max_messages_per_cycle deve ser um inteiro >= 1")
-    if not store.list_outbox(status="pending"):
+    if not store.list_outbox(status="pending", limit=1):
         return 0
     if interface_factory is None:
         from meshtastic.tcp_interface import TCPInterface
@@ -418,7 +439,7 @@ def dispatch_pending(
 
 def outbox_status(
     store: AlertStateStore, now: datetime | None = None
-) -> dict:
+) -> dict[str, Any]:
     """Pending/uncertain outbox items with age, for operator visibility."""
     instant = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
     items = []
@@ -489,11 +510,11 @@ class BoundaryManager:
     """
 
     def __init__(
-        self, *, initial_loader, refresh_loader,
+        self, *, initial_loader: BoundaryLoader, refresh_loader: BoundaryLoader,
         refresh_interval: timedelta = timedelta(days=30),
         retry_interval: timedelta = timedelta(days=1),
-        thread_factory=None,
-    ):
+        thread_factory: Callable[..., Any] | None = None,
+    ) -> None:
         self._initial_loader = initial_loader
         self._refresh_loader = refresh_loader
         self._refresh_interval = refresh_interval
@@ -503,15 +524,20 @@ class BoundaryManager:
                 target=target, name="ibge-boundary-refresh", daemon=True
             )
         )
-        self.boundaries = None
+        self.boundaries: MunicipalBoundaries | None = None
         self.loaded_at: datetime | None = None
         self.next_refresh_at: datetime | None = None
         self.last_error: str | None = None
-        self._thread = None
-        self._pending = None
+        self._thread: Any = None
+        self._pending: tuple[bool, Any] | None = None
         self._lock = threading.Lock()
 
-    def _apply(self, result, *, renewed: bool) -> None:
+    def _apply(
+        self,
+        result: tuple[MunicipalBoundaries, datetime, str | None],
+        *,
+        renewed: bool,
+    ) -> None:
         boundaries, loaded_at, warning = result
         self.boundaries = boundaries
         self.loaded_at = loaded_at
@@ -525,7 +551,7 @@ class BoundaryManager:
                 self.next_refresh_at.date().isoformat(),
             )
 
-    def current(self, now: datetime):
+    def current(self, now: datetime) -> MunicipalBoundaries:
         """Mesh for this cycle: initial load if needed, apply/start renewal."""
         if self.boundaries is None:
             self._apply(self._initial_loader(now), renewed=False)
@@ -574,7 +600,7 @@ class BoundaryManager:
             payload, age_days, self.next_refresh_at.date().isoformat(),
         )
 
-    def status(self, now: datetime) -> dict:
+    def status(self, now: datetime) -> dict[str, Any]:
         age_days = (
             round((now - self.loaded_at).total_seconds() / 86400, 2)
             if self.loaded_at is not None else None
@@ -593,7 +619,7 @@ class BoundaryManager:
 def boundary_cache_status(
     cache_path: Path, *, max_age_days: int, refresh_days: int,
     now: datetime | None = None,
-) -> dict:
+) -> dict[str, Any]:
     """Age of the on-disk IBGE mesh cache, for ``--status`` visibility."""
     instant = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
     if not cache_path.is_file():
@@ -614,7 +640,7 @@ def boundary_cache_status(
     }
 
 
-def main(argv=None) -> int:
+def main(argv: list[str] | None = None) -> int:
     pre_parser = argparse.ArgumentParser(add_help=False)
     pre_parser.add_argument("--config", default="config.yaml")
     pre_args, _ = pre_parser.parse_known_args(argv)
@@ -664,7 +690,9 @@ def main(argv=None) -> int:
     if args.resolve_uncertain is not None and not args.resolution:
         parser.error("--resolution sent|retry é obrigatório com --resolve-uncertain")
     logging.basicConfig(level=getattr(logging, log_level), format="%(asctime)s %(levelname)s %(name)s: %(message)s")
-    store = AlertStateStore(database)
+    store = AlertStateStore(
+        database, retention_days=service["retencao_payload_dias"]
+    )
     boundary_cache = Path(database).parent / "ibge-municipal-boundaries.geojson"
     if args.status:
         payload = outbox_status(store)
@@ -685,13 +713,15 @@ def main(argv=None) -> int:
 
     municipalities = municipality_map(config)
 
-    def initial_boundary_loader(now: datetime):
-        boundaries, used_cache, cache_reason = carregar_limites_com_cache(
+    def initial_boundary_loader(
+        now: datetime,
+    ) -> tuple[MunicipalBoundaries, datetime, str | None]:
+        boundaries, used_cache, cache_reason = load_municipal_boundaries_with_cache(
             municipalities,
             sources["malhas_ibge"],
             boundary_cache,
             timeout=service["timeout_http_segundos"],
-            tentativas=service["tentativas_malha_ibge"],
+            attempts=service["tentativas_malha_ibge"],
             max_cache_age_days=service["idade_maxima_cache_malha_dias"],
         )
         if used_cache:
@@ -706,12 +736,14 @@ def main(argv=None) -> int:
             return boundaries, loaded_at, warning
         return boundaries, now, None
 
-    def refresh_boundary_loader(now: datetime):
-        boundaries = carregar_limites(
+    def refresh_boundary_loader(
+        now: datetime,
+    ) -> tuple[MunicipalBoundaries, datetime, str | None]:
+        boundaries = load_municipal_boundaries(
             municipalities,
             sources["malhas_ibge"],
             timeout=service["timeout_http_segundos"],
-            tentativas=service["tentativas_malha_ibge"],
+            attempts=service["tentativas_malha_ibge"],
             cache_path=boundary_cache,
         )
         return boundaries, datetime.now(timezone.utc), None
@@ -722,18 +754,36 @@ def main(argv=None) -> int:
         refresh_interval=timedelta(days=service["renovacao_malha_ibge_dias"]),
     )
     output_path = Path(output_dir)
+    last_payload_purge: datetime | None = None
     try:
         while True:
             now = datetime.now(timezone.utc)
+            # Retention (M5): purge old payloads at startup and then daily,
+            # off the alert path; dedup keys are preserved by the store.
+            if (
+                last_payload_purge is None
+                or now - last_payload_purge >= timedelta(days=1)
+            ):
+                last_payload_purge = now
+                try:
+                    purged = store.purge_expired_payloads(now=now)
+                    if purged["cap_alerts"] or purged["outbox"]:
+                        LOG.info(
+                            "Retenção de %s dias: payloads antigos removidos: %s",
+                            service["retencao_payload_dias"], purged,
+                        )
+                except Exception:
+                    LOG.exception("Falha na retenção de payloads antigos")
             try:
                 boundaries = boundary_manager.current(now)
-                root = carregar_feed(
+                root = load_cap_feed(
                     None, sources["feed_cap"], service["timeout_http_segundos"],
                     service["tentativas_feed"],
                 )
                 counts = process_feed(
                     root, store, boundaries, now, output_path, destination,
-                    municipalities, service["limite_mensagem_caracteres"], config["regiao"]["uf"],
+                    municipalities, service["limite_mensagem_caracteres"],
+                    municipality_ufs(config),
                 )
                 LOG.info("Feed CAP processado: %s", counts)
             except Exception:

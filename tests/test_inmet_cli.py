@@ -66,7 +66,7 @@ class InmetCliChannelTests(unittest.TestCase):
         }]
         with (
             patch("mesh_alerts.inmet_cli.list_bulletin_status", return_value=records) as status,
-            patch("mesh_alerts.inmet_cli.load_configuration") as load_config,
+            patch("mesh_alerts.inmet_cli.load_config") as load_config,
             patch("mesh_alerts.inmet_cli._transport_tcp") as transport,
             patch("builtins.print") as output,
         ):
@@ -87,7 +87,7 @@ class InmetCliChannelTests(unittest.TestCase):
         }
         with (
             patch("mesh_alerts.inmet_cli.resolve_bulletin", return_value=resolved) as resolve,
-            patch("mesh_alerts.inmet_cli.load_configuration") as load_config,
+            patch("mesh_alerts.inmet_cli.load_config") as load_config,
             patch("mesh_alerts.inmet_cli._transport_tcp") as transport,
             patch("builtins.print") as output,
         ):

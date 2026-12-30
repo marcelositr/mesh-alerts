@@ -4,7 +4,9 @@ from pathlib import Path
 
 import yaml
 
-from mesh_alerts.config import ConfigError, load_config, municipality_map
+from mesh_alerts.config import (
+    ConfigError, load_config, municipality_map, municipality_ufs,
+)
 
 
 class ConfigurationTests(unittest.TestCase):
@@ -160,6 +162,125 @@ class ConfigurationTests(unittest.TestCase):
                 path.write_text(yaml.safe_dump({section: ["valor inválido"]}), encoding="utf-8")
                 with self.assertRaisesRegex(ConfigError, section):
                     load_config(path)
+
+    def _load_yaml(self, payload):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        path = Path(directory.name) / "config.yaml"
+        path.write_text(
+            yaml.safe_dump(payload, allow_unicode=True), encoding="utf-8"
+        )
+        return load_config(path)
+
+    def test_unknown_key_inside_section_is_rejected_with_key_name(self):
+        # A typo must fail loudly instead of silently using the default.
+        for section, key in (
+            ("servico", "timeout_http_segundo"),
+            ("inmet", "canais"),
+            ("fontes", "feed_caps"),
+            ("regiao", "ufs"),
+            ("meshtastic", "portas"),
+        ):
+            with self.subTest(section=section, key=key):
+                with self.assertRaisesRegex(
+                    ConfigError, f"Chaves desconhecidas em '{section}'.*{key}"
+                ):
+                    self._load_yaml({section: {key: 1}})
+
+    def test_unknown_key_inside_municipality_is_rejected(self):
+        with self.assertRaisesRegex(
+            ConfigError, r"Chaves desconhecidas em 'municipios\[1\]'.*codigo"
+        ):
+            self._load_yaml({"municipios": [
+                {"nome": "Cidade A", "codigo_ibge": "3503000", "codigo": "x"},
+            ]})
+
+    def test_timeout_and_attempt_ceilings_are_validated(self):
+        for payload, key in (
+            ({"servico": {"timeout_http_segundos": 301}},
+             "servico.timeout_http_segundos"),
+            ({"servico": {"tentativas_feed": 11}}, "servico.tentativas_feed"),
+            ({"servico": {"tentativas_malha_ibge": 11}},
+             "servico.tentativas_malha_ibge"),
+            ({"inmet": {"timeout_segundos": 301}}, "inmet.timeout_segundos"),
+        ):
+            with self.subTest(key=key):
+                with self.assertRaisesRegex(ConfigError, key):
+                    self._load_yaml(payload)
+        # Boundary values stay valid.
+        config = self._load_yaml({
+            "servico": {"timeout_http_segundos": 300, "tentativas_feed": 10},
+            "inmet": {"timeout_segundos": 300},
+        })
+        self.assertEqual(config["servico"]["timeout_http_segundos"], 300)
+
+    def test_municipality_uf_defaults_to_region_and_multi_uf_is_kept(self):
+        config = self._load_yaml({
+            "regiao": {"uf": "SP"},
+            "municipios": [
+                {"nome": "Ituverava", "codigo_ibge": "3524105"},
+                {"nome": "Uberaba", "codigo_ibge": "3170107", "uf": "mg"},
+            ],
+        })
+        self.assertEqual(
+            municipality_ufs(config), {"Ituverava": "SP", "Uberaba": "MG"}
+        )
+        with self.assertRaisesRegex(ConfigError, r"municipios\[1\]\.uf"):
+            self._load_yaml({"municipios": [
+                {"nome": "Cidade A", "codigo_ibge": "3503000", "uf": "SPO"},
+            ]})
+
+    def test_same_loader_feeds_cap_and_inmet_with_same_defaults(self):
+        # Minimal config: the INMET path used to demand uf/horarios/
+        # intervalos present; the unified loader supplies the same
+        # defaults the CAP path sees.
+        config = self._load_yaml({})
+        self.assertEqual(config["inmet"]["canal"], 1)
+        self.assertEqual(
+            config["inmet"]["horarios"],
+            {"06:00": "manha", "12:00": "tarde", "18:00": "noite"},
+        )
+        self.assertTrue(
+            all(item["uf"] == "SP" for item in config["municipios"])
+        )
+        from mesh_alerts import inmet, inmet_cli
+
+        self.assertIs(inmet.load_config, load_config)
+        self.assertIs(inmet_cli.load_config, load_config)
+
+    def test_inmet_schedule_replaces_default_instead_of_merging(self):
+        config = self._load_yaml({"inmet": {"horarios": {"07:30": "manha"}}})
+        self.assertEqual(config["inmet"]["horarios"], {"07:30": "manha"})
+
+    def test_non_https_or_hostless_source_urls_are_rejected_by_key(self):
+        for payload, key in (
+            ({"fontes": {"feed_cap": "http://example.test/cap"}},
+             "fontes.feed_cap"),
+            ({"fontes": {"malhas_ibge": "https://"}},
+             "fontes.malhas_ibge"),
+            ({"inmet": {"previsao_url": "http://example.test/previsao"}},
+             "inmet.previsao_url"),
+        ):
+            with self.subTest(key=key):
+                with self.assertRaisesRegex(ConfigError, key):
+                    self._load_yaml(payload)
+
+    def test_payload_retention_defaults_to_ninety_days(self):
+        config = load_config("config.yaml")
+        self.assertEqual(config["servico"]["retencao_payload_dias"], 90)
+        with self.assertRaisesRegex(ConfigError, "retencao_payload_dias"):
+            self._load_yaml({"servico": {"retencao_payload_dias": 0}})
+
+    def test_repeated_loads_do_not_mutate_shared_defaults(self):
+        first = self._load_yaml({"municipios": [
+            {"nome": "Uberaba", "codigo_ibge": "3170107", "uf": "MG"},
+        ]})
+        self.assertEqual(first["municipios"][0]["uf"], "MG")
+        second = self._load_yaml({})
+        self.assertEqual(len(second["municipios"]), 6)
+        self.assertTrue(
+            all(item["uf"] == "SP" for item in second["municipios"])
+        )
 
 
 if __name__ == "__main__":

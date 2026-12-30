@@ -54,6 +54,10 @@ servico:
   renovacao_malha_ibge_dias: 30
   # Idade máxima do cache da malha aceita como fallback na inicialização.
   idade_maxima_cache_malha_dias: 90
+  # Retenção dos payloads no banco (alertas CAP inativos e textos já
+  # despachados/falhados). As chaves de deduplicação são preservadas:
+  # alerta antigo retransmitido continua reconhecido como duplicado.
+  retencao_payload_dias: 90
 
 fontes:
   feed_cap: "https://idapfile.mdr.gov.br/idap/api/rss/cap"

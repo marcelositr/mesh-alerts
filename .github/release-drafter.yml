@@ -1,39 +1,52 @@
+# Schema do release-drafter v8 (auditoria 2026-12-30, M9): a v8 rejeita
+# $TITLE/$AUTHOR/$NUMBER em change-template e depreciou
+# categories[*].labels e o bloco version-resolver. Categorias usam
+# `when.labels`; resolução de versão usa categorias
+# `type: version-resolver` com `semver-increment`.
 name-template: "v$RESOLVED_VERSION"
 tag-template: "v$RESOLVED_VERSION"
 categories:
   - title: "🚨 Alertas e funcionalidades"
-    labels:
-      - "feature"
-      - "enhancement"
+    semver-increment: minor
+    when:
+      labels:
+        - "feature"
+        - "enhancement"
   - title: "🐛 Correções"
-    labels:
-      - "bug"
-      - "fix"
+    when:
+      labels:
+        - "bug"
+        - "fix"
   - title: "🔐 Segurança e dependências"
-    labels:
-      - "security"
-      - "dependencies"
+    when:
+      labels:
+        - "security"
+        - "dependencies"
   - title: "📚 Documentação"
-    labels:
-      - "documentation"
-change-template: "- $TITLE (#$NUMBER) @$AUTHOR"
+    when:
+      labels:
+        - "documentation"
+  - type: "version-resolver"
+    semver-increment: "major"
+    when:
+      label: "major"
+  - type: "version-resolver"
+    semver-increment: "minor"
+    when:
+      label: "minor"
+  - type: "version-resolver"
+    semver-increment: "patch"
+    when:
+      labels:
+        - "patch"
+        - "bug"
+        - "fix"
+        - "dependencies"
+  # Fallback: sem nenhum rótulo acima, a próxima versão é patch.
+  - type: "version-resolver"
+    semver-increment: "patch"
+change-template: "- $CHANGE_TITLE ($CHANGE_REFERENCE) $CHANGE_AUTHORS"
 change-title-escapes: "\\<*_&"
-version-resolver:
-  major:
-    labels:
-      - "major"
-  minor:
-    labels:
-      - "minor"
-      - "feature"
-      - "enhancement"
-  patch:
-    labels:
-      - "patch"
-      - "bug"
-      - "fix"
-      - "dependencies"
-  default: patch
 template: |
   ## Alterações
 

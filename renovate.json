@@ -1,17 +1,34 @@
 {
   "$schema": "https://docs.renovatebot.com/renovate-schema.json",
-  "extends": ["config:recommended"],
-  "enabledManagers": ["pep621"],
+  "extends": [
+    "config:recommended"
+  ],
+  "enabledManagers": [
+    "pep621",
+    "github-actions"
+  ],
   "timezone": "America/Sao_Paulo",
-  "schedule": ["before 10am on Monday"],
+  "schedule": [
+    "before 10am on Monday"
+  ],
   "dependencyDashboard": true,
-  "prConcurrentLimit": 5,
+  "prConcurrentLimit": 2,
   "automerge": false,
-  "labels": ["dependencies"],
+  "labels": [
+    "dependencies"
+  ],
   "packageRules": [
     {
-      "matchManagers": ["pep621"],
+      "matchManagers": [
+        "pep621"
+      ],
       "groupName": "Python dependencies"
+    },
+    {
+      "matchManagers": [
+        "github-actions"
+      ],
+      "groupName": "GitHub Actions"
     }
   ]
 }

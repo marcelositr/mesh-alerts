@@ -1,8 +1,8 @@
 name: Live CAP and IBGE reference validation
 
+# Só agendado/manual (auditoria 2026-12-30, M9): validar o feed
+# nacional a cada push custava rede e tempo sem sinal novo.
 on:
-  push:
-    branches: ["**"]
   workflow_dispatch:
   schedule:
     - cron: "17 */6 * * *"
@@ -21,6 +21,8 @@ jobs:
     steps:
       - name: Check out repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - name: Set up Python
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
@@ -40,6 +42,8 @@ jobs:
     steps:
       - name: Check out repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - name: Set up Python
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:

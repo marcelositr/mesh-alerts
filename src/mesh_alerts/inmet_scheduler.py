@@ -144,7 +144,14 @@ def process_bulletin(
             municipality, period, config=config, now=when
         )
     )
-    counts = {"prepared": 0, "sent": 0, "duplicate": 0, "unavailable": 0, "failed": 0}
+    # "retryable" counts preparation failures (forecast unavailable or API
+    # error) that persisted nothing and may succeed on a later attempt inside
+    # the recovery window. Transport failures are never retryable: delivery
+    # outcome is uncertain and must not be retransmitted automatically.
+    counts = {
+        "prepared": 0, "sent": 0, "duplicate": 0,
+        "unavailable": 0, "failed": 0, "retryable": 0,
+    }
     connection = _connect(database)
     try:
         municipalities = config["municipios"]
@@ -201,10 +208,12 @@ def process_bulletin(
             except ForecastUnavailableError as exc:
                 LOG.warning("Previsão indisponível para %s: %s", municipality["nome"], exc)
                 counts["unavailable"] += 1
+                counts["retryable"] += 1
                 continue
             except Exception:
                 LOG.exception("Falha ao preparar previsão de %s", municipality["nome"])
                 counts["failed"] += 1
+                counts["retryable"] += 1
                 continue
 
             counts["prepared"] += 1

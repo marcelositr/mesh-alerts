@@ -88,6 +88,17 @@ class InmetForecastTests(unittest.TestCase):
         self.assertNotIn("cod_icone", message)
         self.assertNotIn("tendência", message.lower())
 
+    def test_long_accented_summary_respects_byte_budget(self):
+        forecast = dict(self.forecast)
+        forecast["resumo"] = (
+            "Atenção para pancadas de chuva forte com raios e rajadas de vento "
+            "em toda a região durante a manhã e o início da tarde, com risco "
+            "de alagamentos em áreas baixas e transbordamento de córregos. "
+        ) * 3
+        message = format_bulletin_message(self.municipality, "manha", forecast)
+        self.assertLessEqual(len(message.encode("utf-8")), 220)
+        self.assertTrue(message.startswith("ITUVERAVA/SP • MANHÃ | Atenção"))
+
     def test_optional_fields_are_omitted_not_rendered_as_none(self):
         message = format_bulletin_message(
             self.municipality,

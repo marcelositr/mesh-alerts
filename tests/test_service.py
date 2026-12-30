@@ -5,7 +5,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from unittest.mock import patch
 
-from mesh_alerts.service import _safe_filename, dispatch_pending, process_feed
+from mesh_alerts.service import _make_messages, _safe_filename, dispatch_pending, process_feed
 from mesh_alerts.state import AlertStateStore
 
 
@@ -210,6 +210,26 @@ class MeshAlertsServiceTests(unittest.TestCase):
             self.assertEqual(saved_payload["urgency"], "Expected")
             self.assertEqual(saved_payload["certainty"], "Likely")
             self.assertEqual(saved_payload["senderName"], "Defesa Civil Estadual")
+
+    def test_accented_messages_respect_byte_budget_not_character_count(self):
+        headline = (
+            "Atenção: inundação e deslizamento em áreas de encosta após chuva "
+            "intensa durante a madrugada em toda a região metropolitana. "
+        ) * 4
+        info = ET.fromstring(
+            '<info xmlns="urn:oasis:names:tc:emergency:cap:1.2">'
+            f"<headline>{headline}</headline>"
+            "<event>INUNDAÇÃO</event><severity>Severe</severity>"
+            "<urgency>Immediate</urgency><certainty>Observed</certainty>"
+            "<description>Áreas ribeirinhas alagadas.</description>"
+            "<instruction>Evite áreas alagadas e não atravesse pontes submersas "
+            "durante a cheia dos rios da região.</instruction>"
+            "</info>"
+        )
+        messages = _make_messages(None, ["Ituverava", "Guará"], [info], region_uf="SP")
+        self.assertGreaterEqual(len(messages), 3)
+        for message in messages:
+            self.assertLessEqual(len(message.encode("utf-8")), 220, message)
 
 
 if __name__ == "__main__":

@@ -1,7 +1,7 @@
 import unittest
 from unittest.mock import Mock, patch
 
-from mesh_alerts.inmet_cli import main
+from mesh_alerts.inmet_cli import _slot_completed, main
 
 
 class InmetCliChannelTests(unittest.TestCase):
@@ -78,6 +78,13 @@ class InmetCliChannelTests(unittest.TestCase):
         transport.assert_not_called()
         self.assertIn('"failed"', output.call_args.args[0])
         self.assertIn("transport unavailable", output.call_args.args[0])
+
+    def test_slot_with_retryable_failure_is_not_completed(self):
+        # The loop must keep the slot open for a retry inside the recovery
+        # window instead of marking it done after a transient failure.
+        self.assertFalse(_slot_completed({"unavailable": 2, "retryable": 2}))
+        self.assertTrue(_slot_completed({"sent": 2, "retryable": 0}))
+        self.assertTrue(_slot_completed({"prepared": 0}))
 
 
 if __name__ == "__main__":

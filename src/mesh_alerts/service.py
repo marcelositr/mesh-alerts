@@ -18,6 +18,7 @@ from .cap import (
     parse_cap_datetime, references_to_records,
 )
 from .config import ConfigError, load_config, municipality_map
+from .message_text import MAX_MESSAGE_BYTES, truncate_message
 from .state import AlertStateStore
 from .region import carregar_feed, carregar_limites_com_cache
 
@@ -81,14 +82,17 @@ def _actionable_instruction(instruction: str, headline: str, description: str, l
         selected.append(sentence)
     if not selected:
         return None
-    return ("Orientação: " + " ".join(selected))[:limit]
+    return truncate_message("Orientação: " + " ".join(selected), limit)
 
 
 def _make_messages(
     alert: ET.Element, cities: list[str], infos: list[ET.Element],
-    limit: int = 220, region_uf: str = "",
+    limit: int = MAX_MESSAGE_BYTES, region_uf: str = "",
 ) -> list[str]:
-    """Build separate identity, headline, classification, and optional guidance messages."""
+    """Build separate identity, headline, classification, and optional guidance messages.
+
+    ``limit`` is a UTF-8 byte budget per packet, not a character count.
+    """
     info = infos[0]
     headline = _text(info, "c:headline") or _text(info, "c:event") or "Alerta da Defesa Civil"
     severity, urgency, certainty = (
@@ -104,12 +108,12 @@ def _make_messages(
 
     labels = [f"{city.upper()}/{region_uf.upper()}" if region_uf else city.upper() for city in cities]
     messages = [
-        f"MESH ALERTS | {', '.join(labels)}"[:limit],
-        headline[:limit],
+        truncate_message(f"MESH ALERTS | {', '.join(labels)}", limit),
+        truncate_message(headline, limit),
     ]
     qualifiers = [value for value in (severity, urgency, certainty) if value and value.casefold() != "unknown"]
     if qualifiers:
-        messages.append(" / ".join(qualifiers)[:limit])
+        messages.append(truncate_message(" / ".join(qualifiers), limit))
 
     guidance = _actionable_instruction(instruction, headline, description, limit)
     if guidance:
@@ -131,7 +135,7 @@ def _write_text_file(
 def process_feed(
     root: ET.Element, store: AlertStateStore, boundaries, now: datetime,
     output_dir: Path, destination: str, municipalities: dict[str, str] | None = None,
-    message_limit: int = 220, region_uf: str = "",
+    message_limit: int = MAX_MESSAGE_BYTES, region_uf: str = "",
 ) -> dict[str, int]:
     if municipalities is None:
         municipalities = municipality_map(load_config())

@@ -44,6 +44,91 @@ def _digest(value: str) -> str:
     return hashlib.sha256(value.encode("utf-8")).hexdigest()
 
 
+# Pending rows invalidated only because the alert was not yet current may be
+# resurrected when it becomes current; transport failures may not.
+_INVALIDATED_BEFORE_CURRENT_ERRORS = (
+    "Alert expired or no longer current",
+    "Alert expired or was superseded before dispatch",
+)
+
+
+def _queue_messages(
+    connection: sqlite3.Connection,
+    *,
+    sender: str,
+    identifier: str,
+    action: str,
+    messages: Sequence[str],
+    destination: str,
+    now_text: str,
+    resurrect_invalidated: bool = False,
+) -> int:
+    """Enqueue each packet at most once, keyed by sender/identifier/action/index."""
+    queued = 0
+    for index, message in enumerate(messages, start=1):
+        if not isinstance(message, str) or not message.strip():
+            continue
+        # A CAP alert can enqueue several independently delivered Meshtastic
+        # packets while preserving idempotency per packet.
+        message_key = _digest(f"{sender}\n{identifier}\n{action}\n{index}")
+        cursor = connection.execute(
+            """INSERT OR IGNORE INTO outbox
+               (message_key, sender, identifier, action, destination,
+                message_text, status, created_at, updated_at)
+               VALUES (?, ?, ?, ?, ?, ?, 'pending', ?, ?)""",
+            (message_key, sender, identifier, action, destination, message, now_text, now_text),
+        )
+        if cursor.rowcount:
+            queued += cursor.rowcount
+        elif resurrect_invalidated:
+            # One literal UPDATE per known invalidation error: the query text
+            # never depends on data, only bound parameters do.
+            for invalidated_error in _INVALIDATED_BEFORE_CURRENT_ERRORS:
+                cursor = connection.execute(
+                    """UPDATE outbox
+                        SET status='pending', message_text=?, destination=?,
+                            updated_at=?, last_error=NULL
+                        WHERE message_key=? AND status='failed'
+                          AND last_error=?""",
+                    (message, destination, now_text, message_key, invalidated_error),
+                )
+                queued += cursor.rowcount
+    return queued
+
+
+def _suppression(
+    connection: sqlite3.Connection, sender: str, identifier: str, sent_dt: datetime
+) -> str | None:
+    """Return 'Cancel'/'Update' if a later message already references this alert.
+
+    A Cancel/Update can arrive before the Alert it references (truncated or
+    reordered feeds). The referenced ``sent`` must match exactly when the
+    reference carried one; legacy rows without it match by identity, which is
+    how they were validated when stored.
+    """
+    rows = connection.execute(
+        """SELECT referencer.msg_type, referencer.sent
+           FROM cap_references AS refs
+           JOIN cap_alerts AS referencer
+             ON referencer.sender = refs.alert_sender
+            AND referencer.identifier = refs.alert_identifier
+           WHERE refs.referenced_sender = ?
+             AND refs.referenced_identifier = ?
+             AND referencer.msg_type IN ('Update', 'Cancel')
+             AND NOT (referencer.sender = ? AND referencer.identifier = ?)
+             AND (refs.referenced_sent IS NULL OR refs.referenced_sent = ?)""",
+        (sender, identifier, sender, identifier, sent_dt.isoformat()),
+    ).fetchall()
+    found: str | None = None
+    for msg_type, referencer_sent in rows:
+        if _parse_aware_datetime(referencer_sent, "stored sent") <= sent_dt:
+            continue
+        if msg_type == "Cancel":
+            return "Cancel"
+        found = "Update"
+    return found
+
+
 class AlertStateStore:
     """SQLite-backed CAP lifecycle state and persistent outbound queue.
 
@@ -84,6 +169,7 @@ class AlertStateStore:
                     alert_identifier TEXT NOT NULL,
                     referenced_sender TEXT NOT NULL,
                     referenced_identifier TEXT NOT NULL,
+                    referenced_sent TEXT,
                     PRIMARY KEY (
                         alert_sender, alert_identifier,
                         referenced_sender, referenced_identifier
@@ -114,6 +200,16 @@ class AlertStateStore:
                     ON cap_alerts(active, expires_at);
                 """
             )
+            # Databases created before referenced_sent existed need the column
+            # so a Cancel/Update seen before its Alert can be matched by the
+            # exact referenced sent timestamp when the Alert finally arrives.
+            reference_columns = {
+                row[1] for row in connection.execute("PRAGMA table_info(cap_references)")
+            }
+            if "referenced_sent" not in reference_columns:
+                connection.execute(
+                    "ALTER TABLE cap_references ADD COLUMN referenced_sent TEXT"
+                )
 
     def _connect(self) -> sqlite3.Connection:
         connection = sqlite3.connect(
@@ -226,40 +322,90 @@ class AlertStateStore:
         })
         content_hash = _digest(canonical)
         is_expired = expires_dt is not None and expires_dt <= now_dt
+        messages = (
+            [message_text] if isinstance(message_text, str)
+            else list(message_text or ())
+        )
 
         with self._transaction() as connection:
             existing = connection.execute(
                 """SELECT content_hash, sent, msg_type, payload_json, expires_at,
-                          matches_region, active
+                          matches_region, active, lifecycle_state
                    FROM cap_alerts WHERE sender=? AND identifier=?""",
                 (sender, identifier),
             ).fetchone()
             if existing:
+                suppression = (
+                    _suppression(connection, sender, identifier, sent_dt)
+                    if msg_type == "Alert" else None
+                )
                 if existing["content_hash"] == content_hash:
+                    # Identical reprocessing is a duplicate, unless the first
+                    # pass recorded the alert without a message to enqueue.
+                    if (
+                        msg_type in ("Alert", "Update")
+                        and existing["active"]
+                        and bool(matches_region)
+                        and not is_expired
+                        and suppression is None
+                        and messages
+                    ):
+                        queued = _queue_messages(
+                            connection, sender=sender, identifier=identifier,
+                            action=msg_type.lower(), messages=messages,
+                            destination=destination, now_text=now_text,
+                        )
+                        if queued:
+                            return "queued"
                     return "duplicate"
 
                 # Region membership and currentness are derived from configuration
                 # and wall-clock time, not immutable CAP content. Refresh those
                 # fields for an unchanged Alert instead of treating it as a conflict.
+                # An alert first seen before its effective time is stored inactive
+                # with a sparse payload (no current info block yet); when it
+                # becomes current the payload fills in, which is the same source
+                # alert transitioning, not a conflict.
                 stored_payload = json.loads(existing["payload_json"])
                 comparable_stored_payload = dict(stored_payload)
                 comparable_new_payload = dict(payload)
                 comparable_stored_payload.pop("cities", None)
                 comparable_new_payload.pop("cities", None)
+                stored_references = {
+                    (row[0], row[1])
+                    for row in connection.execute(
+                        """SELECT referenced_sender, referenced_identifier
+                           FROM cap_references
+                           WHERE alert_sender=? AND alert_identifier=?""",
+                        (sender, identifier),
+                    )
+                }
                 same_source_alert = (
-                    msg_type == "Alert"
-                    and existing["msg_type"] == "Alert"
-                    and not normalized_references
+                    msg_type in ("Alert", "Update")
+                    and existing["msg_type"] == msg_type
+                    and stored_references == {
+                        (ref_sender, ref_identifier)
+                        for ref_sender, ref_identifier, _ in normalized_references
+                    }
                     and existing["sent"] == sent_dt.isoformat()
                     and existing["expires_at"] == (expires_dt.isoformat() if expires_dt else None)
-                    and comparable_stored_payload == comparable_new_payload
+                    and (
+                        comparable_stored_payload == comparable_new_payload
+                        or existing["lifecycle_state"] == "inactive"
+                    )
                 )
                 if not same_source_alert:
                     return "conflict"
 
-                active = not is_expired and bool(is_current)
+                was_inactive = existing["lifecycle_state"] == "inactive"
+                active = (
+                    not is_expired and bool(is_current) and suppression is None
+                )
                 lifecycle_state = (
-                    "expired" if is_expired else "active" if active else "inactive"
+                    "expired" if is_expired else
+                    "cancelled" if suppression == "Cancel" else
+                    "superseded" if suppression == "Update" else
+                    "active" if active else "inactive"
                 )
                 connection.execute(
                     """UPDATE cap_alerts
@@ -282,7 +428,22 @@ class AlertStateStore:
                              AND action IN ('alert', 'update')""",
                         (now_text, sender, identifier),
                     )
-                return "expired" if is_expired else "recorded"
+                    if is_expired:
+                        return "expired"
+                    return "cancelled" if suppression == "Cancel" else "recorded"
+                # Transition into current/region-matching state (effective time
+                # reached or configuration changed) enqueues exactly once: the
+                # deterministic message keys make reprocessing a no-op.
+                if bool(matches_region) and messages:
+                    queued = _queue_messages(
+                        connection, sender=sender, identifier=identifier,
+                        action=msg_type.lower(), messages=messages,
+                        destination=destination, now_text=now_text,
+                        resurrect_invalidated=was_inactive,
+                    )
+                    if queued:
+                        return "queued"
+                return "recorded"
 
             affected_local_alert = False
             if msg_type in ("Update", "Cancel"):
@@ -323,10 +484,20 @@ class AlertStateStore:
                             (now_text, ref_sender, ref_identifier),
                         )
 
-            active = not is_expired and msg_type != "Cancel" and bool(is_current)
+            # A Cancel/Update may have been recorded before this Alert ever
+            # appeared; it must not be queued now that it finally shows up.
+            suppression = (
+                _suppression(connection, sender, identifier, sent_dt)
+                if msg_type == "Alert" else None
+            )
+            active = (
+                not is_expired and msg_type != "Cancel"
+                and bool(is_current) and suppression is None
+            )
             lifecycle_state = (
                 "expired" if is_expired else
-                "cancelled" if msg_type == "Cancel" else
+                "cancelled" if msg_type == "Cancel" or suppression == "Cancel" else
+                "superseded" if suppression == "Update" else
                 "active" if active else "inactive"
             )
             connection.execute(
@@ -350,45 +521,36 @@ class AlertStateStore:
                         continue
                 connection.execute(
                     """INSERT INTO cap_references
-                       (alert_sender, alert_identifier, referenced_sender, referenced_identifier)
-                       VALUES (?, ?, ?, ?)""",
-                    (sender, identifier, ref_sender, ref_identifier),
+                       (alert_sender, alert_identifier, referenced_sender,
+                        referenced_identifier, referenced_sent)
+                       VALUES (?, ?, ?, ?, ?)""",
+                    (
+                        sender, identifier, ref_sender, ref_identifier,
+                        ref_sent.isoformat() if ref_sent else None,
+                    ),
                 )
 
             if is_expired:
                 return "expired"
+            if suppression is not None:
+                return "cancelled" if suppression == "Cancel" else "recorded"
 
-            messages = (
-                [message_text] if isinstance(message_text, str)
-                else list(message_text or ())
-            )
+            # Alert/Update only queue while current: a future-effective alert
+            # is recorded inactive and queued by the transition branch when
+            # it becomes current, instead of being invalidated before dispatch.
             should_queue = (
                 bool(messages)
                 and (
-                    (msg_type in ("Alert", "Update") and bool(matches_region))
+                    (msg_type in ("Alert", "Update") and bool(matches_region) and active)
                     or (msg_type == "Cancel" and affected_local_alert)
                 )
             )
             if should_queue:
-                action = msg_type.lower()
-                queued = 0
-                for index, message in enumerate(messages, start=1):
-                    if not isinstance(message, str) or not message.strip():
-                        continue
-                    # A CAP alert can now enqueue several independently delivered
-                    # Meshtastic packets while preserving idempotency per packet.
-                    message_key = _digest(f"{sender}\n{identifier}\n{action}\n{index}")
-                    connection.execute(
-                        """INSERT OR IGNORE INTO outbox
-                           (message_key, sender, identifier, action, destination,
-                            message_text, status, created_at, updated_at)
-                           VALUES (?, ?, ?, ?, ?, ?, 'pending', ?, ?)""",
-                        (
-                            message_key, sender, identifier, action, destination,
-                            message, now_text, now_text,
-                        ),
-                    )
-                    queued += connection.execute("SELECT changes()").fetchone()[0]
+                queued = _queue_messages(
+                    connection, sender=sender, identifier=identifier,
+                    action=msg_type.lower(), messages=messages,
+                    destination=destination, now_text=now_text,
+                )
                 return "queued" if queued else "recorded"
             return "cancelled" if msg_type == "Cancel" else "recorded"
 

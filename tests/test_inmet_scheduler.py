@@ -230,6 +230,76 @@ class InmetSchedulerTests(unittest.TestCase):
         self.assertTrue(all(row["detail"] == "transport unavailable" for row in rows))
         self.assertEqual(list_bulletin_status(self.database, local_date="2026-10-21"), [])
 
+    def test_unavailable_forecast_is_retryable_and_retry_sends_exactly_once(self):
+        calls = []
+        api_down = True
+
+        def flaky_builder(municipality, period, now):
+            if api_down:
+                raise ForecastUnavailableError("forecast not published yet")
+            return self.builder(municipality, period, now)
+
+        first = process_bulletin(
+            self.config,
+            self.database,
+            "manha",
+            now=self.now,
+            transport_sender=calls.append,
+            simulate=False,
+            message_builder=flaky_builder,
+            sleep=lambda _: None,
+        )
+        self.assertEqual(first["unavailable"], 2)
+        self.assertEqual(first["retryable"], 2)
+        self.assertEqual(first["sent"], 0)
+        self.assertEqual(calls, [])
+
+        # Retry inside the recovery window: the bulletin goes out once.
+        api_down = False
+        second = process_bulletin(
+            self.config,
+            self.database,
+            "manha",
+            now=self.now + timedelta(minutes=5),
+            transport_sender=calls.append,
+            simulate=False,
+            message_builder=flaky_builder,
+            sleep=lambda _: None,
+        )
+        self.assertEqual(second["sent"], 2)
+        self.assertEqual(second["retryable"], 0)
+        self.assertEqual(len(calls), 2)
+
+        third = process_bulletin(
+            self.config,
+            self.database,
+            "manha",
+            now=self.now + timedelta(minutes=10),
+            transport_sender=calls.append,
+            simulate=False,
+            message_builder=flaky_builder,
+            sleep=lambda _: None,
+        )
+        self.assertEqual(third["duplicate"], 2)
+        self.assertEqual(len(calls), 2)
+
+    def test_preparation_error_is_retryable_but_transport_failure_is_not(self):
+        def broken_builder(municipality, period, now):
+            raise OSError("network unreachable")
+
+        result = process_bulletin(
+            self.config,
+            self.database,
+            "manha",
+            now=self.now,
+            transport_sender=lambda _: None,
+            simulate=False,
+            message_builder=broken_builder,
+            sleep=lambda _: None,
+        )
+        self.assertEqual(result["failed"], 2)
+        self.assertEqual(result["retryable"], 2)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -11,6 +11,7 @@ from typing import Any
 from zoneinfo import ZoneInfo
 
 from .inmet_config import load_configuration
+from .message_text import truncate_message
 
 PERIOD_LABELS = {"manha": "MANHÃ", "tarde": "TARDE", "noite": "NOITE"}
 USER_AGENT = "mesh-alerts/0.1"
@@ -127,7 +128,11 @@ def format_bulletin_message(
         wind = WIND_INTENSITY_LABELS.get(wind.casefold(), wind.casefold())
         parts.append(f"Vento {wind}")
 
-    return f"{name.upper()}/{state} • {PERIOD_LABELS[period]} | " + " | ".join(parts)
+    # Same UTF-8 byte budget as CAP messages; a long API summary must not
+    # produce a packet the radio refuses.
+    return truncate_message(
+        f"{name.upper()}/{state} • {PERIOD_LABELS[period]} | " + " | ".join(parts)
+    )
 
 
 def build_municipal_bulletin(

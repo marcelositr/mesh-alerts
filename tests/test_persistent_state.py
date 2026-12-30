@@ -1,3 +1,4 @@
+import sqlite3
 import tempfile
 import unittest
 from datetime import datetime, timezone
@@ -200,6 +201,121 @@ class AlertStateStoreTests(unittest.TestCase):
         self.assertEqual(stored["lifecycle_state"], "expired")
         self.assertEqual(self.store.list_outbox(status="pending"), [])
         self.assertEqual(self.store.list_outbox(status="failed")[0]["identifier"], "alert-001")
+
+    def test_future_effective_alert_queues_once_when_it_becomes_current(self):
+        # First seen before its effective time: no current info block, so the
+        # stored payload is sparse and nothing is queued.
+        first = self.add_alert(
+            payload={"headline": ""},
+            matches_region=False,
+            is_current=False,
+            message_text=None,
+            expires_at=EXPIRES,
+        )
+        self.assertEqual(first, "recorded")
+        self.assertEqual(self.store.list_outbox(), [])
+        stored = self.store.get_alert("civil.defesa@example.gov.br", "alert-001")
+        self.assertEqual(stored["lifecycle_state"], "inactive")
+
+        # Effective time reached: same alert, payload filled in. It must be
+        # queued exactly once, not dropped as recorded/conflict/duplicate.
+        self.assertEqual(self.add_alert(expires_at=EXPIRES), "queued")
+        self.assertEqual(len(self.store.list_outbox(status="pending")), 1)
+        self.assertEqual(self.add_alert(expires_at=EXPIRES), "duplicate")
+        self.assertEqual(
+            self.add_alert(expires_at=EXPIRES, matches_region=False, message_text=None),
+            "recorded",
+        )
+        self.assertEqual(self.add_alert(expires_at=EXPIRES), "recorded")
+        self.assertEqual(len(self.store.list_outbox()), 1)
+
+    def test_region_match_change_queues_previously_unmatched_alert_once(self):
+        self.assertEqual(
+            self.add_alert(matches_region=False, message_text=None),
+            "recorded",
+        )
+        self.assertEqual(self.store.list_outbox(), [])
+        self.assertEqual(self.add_alert(), "queued")
+        self.assertEqual(self.add_alert(), "duplicate")
+        self.assertEqual(len(self.store.list_outbox(status="pending")), 1)
+
+    def test_cancel_arriving_before_alert_suppresses_late_alert(self):
+        cancel = self.add_alert(
+            identifier="cancel-001",
+            sent="2026-10-22T11:30:00Z",
+            msg_type="Cancel",
+            references=[("civil.defesa@example.gov.br", "alert-001", SENT)],
+            matches_region=False,
+            message_text=None,
+        )
+        self.assertEqual(cancel, "cancelled")
+        self.assertEqual(self.add_alert(), "cancelled")
+        self.assertEqual(self.store.list_outbox(), [])
+        stored = self.store.get_alert("civil.defesa@example.gov.br", "alert-001")
+        self.assertEqual(stored["active"], 0)
+        self.assertEqual(stored["lifecycle_state"], "cancelled")
+        self.assertEqual(self.add_alert(), "duplicate")
+        self.assertEqual(self.store.list_outbox(), [])
+
+    def test_update_arriving_before_alert_suppresses_late_alert(self):
+        update = self.add_alert(
+            identifier="alert-002",
+            sent="2026-10-22T11:30:00Z",
+            msg_type="Update",
+            references=[("civil.defesa@example.gov.br", "alert-001", SENT)],
+            message_text="ALERTA atualizado",
+        )
+        self.assertEqual(update, "queued")
+        self.assertEqual(self.add_alert(), "recorded")
+        stored = self.store.get_alert("civil.defesa@example.gov.br", "alert-001")
+        self.assertEqual(stored["lifecycle_state"], "superseded")
+        self.assertEqual(
+            [item["action"] for item in self.store.list_outbox()], ["update"]
+        )
+
+    def test_cancel_with_mismatched_referenced_sent_does_not_suppress_late_alert(self):
+        self.add_alert(
+            identifier="cancel-001",
+            sent="2026-10-22T11:30:00Z",
+            msg_type="Cancel",
+            references=[(
+                "civil.defesa@example.gov.br",
+                "alert-001",
+                "2026-10-22T10:59:00Z",
+            )],
+            matches_region=False,
+            message_text=None,
+        )
+        self.assertEqual(self.add_alert(), "queued")
+        self.assertEqual(len(self.store.list_outbox(status="pending")), 1)
+
+    def test_legacy_database_without_referenced_sent_is_migrated(self):
+        self.add_alert(
+            identifier="cancel-001",
+            sent="2026-10-22T11:30:00Z",
+            msg_type="Cancel",
+            references=[("civil.defesa@example.gov.br", "alert-001", SENT)],
+            matches_region=False,
+            message_text=None,
+        )
+        # Simulate a database created before referenced_sent existed.
+        with sqlite3.connect(self.db_path) as connection:
+            connection.execute(
+                "ALTER TABLE cap_references DROP COLUMN referenced_sent"
+            )
+        reopened = AlertStateStore(self.db_path)
+        result = reopened.process_cap_alert(
+            sender="civil.defesa@example.gov.br",
+            identifier="alert-001",
+            sent=SENT,
+            msg_type="Alert",
+            payload={"headline": "Alerta de teste"},
+            matches_region=True,
+            message_text="ALERTA: teste",
+            now=NOW,
+        )
+        self.assertEqual(result, "cancelled")
+        self.assertEqual(reopened.list_outbox(), [])
 
 
 if __name__ == "__main__":

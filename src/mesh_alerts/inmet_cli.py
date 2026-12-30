@@ -6,11 +6,21 @@ import argparse
 import json
 import logging
 import time
-from datetime import datetime
+from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 
 from .inmet_config import load_configuration
 from .inmet_scheduler import process_bulletin, get_due_schedule_slot, list_bulletin_status
+
+# Spacing between retries of a slot whose forecast preparation failed
+# transiently. Well inside the default 30-minute recovery window, without
+# hammering the INMET API on every loop iteration.
+RETRY_INTERVAL_SECONDS = 300
+
+
+def _slot_completed(counts: dict) -> bool:
+    """A slot is done only when nothing failed transiently during preparation."""
+    return not counts.get("retryable")
 
 
 def _transport_tcp(host: str, port: int, channel: int, destination: str):
@@ -95,13 +105,20 @@ def main(argv=None) -> int:
 
     timezone = ZoneInfo(config["inmet"].get("fuso_horario", "America/Sao_Paulo"))
     last_slot = None
+    retry_slot = None
+    retry_not_before = None
     try:
         while True:
             now = datetime.now(timezone)
             scheduled = None if args.period else get_due_schedule_slot(config, now)
             period = args.period or (scheduled[1] if scheduled else None)
             slot = (now.date().isoformat(), scheduled[0] if scheduled else "manual", period)
-            if period and slot != last_slot:
+            waiting_retry = (
+                slot == retry_slot
+                and retry_not_before is not None
+                and now < retry_not_before
+            )
+            if period and slot != last_slot and not waiting_retry:
                 logging.getLogger(__name__).info(
                     "%s boletim INMET para %s municípios",
                     "Transmitindo" if args.send else "Simulando",
@@ -116,7 +133,21 @@ def main(argv=None) -> int:
                     simulate=not args.send,
                 )
                 logging.getLogger(__name__).info("Resultado do ciclo: %s", counts)
-                last_slot = slot
+                if _slot_completed(counts):
+                    last_slot = slot
+                    retry_slot = None
+                    retry_not_before = None
+                else:
+                    # Transient preparation failure: keep the slot open and
+                    # retry inside the recovery window instead of giving up
+                    # until the next scheduled period. Municipalities already
+                    # sent are deduplicated by the scheduler.
+                    retry_slot = slot
+                    retry_not_before = now + timedelta(seconds=RETRY_INTERVAL_SECONDS)
+                    logging.getLogger(__name__).warning(
+                        "Boletim incompleto; nova tentativa em %s segundos",
+                        RETRY_INTERVAL_SECONDS,
+                    )
             if not args.loop:
                 return 0
             time.sleep(10)

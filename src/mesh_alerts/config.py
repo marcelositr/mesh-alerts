@@ -151,8 +151,9 @@ def load_config(path: str | Path = DEFAULT_CONFIG_PATH) -> dict[str, Any]:
     service["limite_mensagem_caracteres"] = _positive_int(
         service.get("limite_mensagem_caracteres"), "servico.limite_mensagem_caracteres", 50
     )
+    # Historical key name; the budget is UTF-8 bytes per Meshtastic packet.
     if service["limite_mensagem_caracteres"] > 220:
-        raise ConfigError("'servico.limite_mensagem_caracteres' deve ser no máximo 220.")
+        raise ConfigError("'servico.limite_mensagem_caracteres' deve ser no máximo 220 bytes.")
     if service.get("nivel_log") not in LOG_LEVELS:
         raise ConfigError("'servico.nivel_log' deve ser DEBUG, INFO, WARNING ou ERROR.")
     for key in ("banco", "diretorio_txt"):

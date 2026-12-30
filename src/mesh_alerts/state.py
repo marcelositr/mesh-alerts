@@ -9,10 +9,19 @@ import hashlib
 import json
 import sqlite3
 from contextlib import contextmanager
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Iterator, Sequence
 
+
+# Schema migrations are versioned with PRAGMA user_version (audit
+# 2026-12-30, finding M5): v1 is the original tables, v2 formalizes
+# cap_references.referenced_sent (A2) and the outbox priority columns
+# (M6) that previously arrived via ad-hoc column checks. Databases from
+# before versioning report user_version=0 with the tables already present
+# and migrate through the same steps without losing rows.
+SCHEMA_VERSION = 2
+DEFAULT_RETENTION_DAYS = 90
 
 VALID_MESSAGE_TYPES = {"Alert", "Update", "Cancel"}
 VALID_OUTBOX_STATES = {"pending", "sending", "sent", "uncertain", "failed"}
@@ -160,17 +169,48 @@ class AlertStateStore:
     a temporary directory or a network filesystem.
     """
 
-    def __init__(self, database_path: str | Path):
+    def __init__(
+        self,
+        database_path: str | Path,
+        *,
+        retention_days: int = DEFAULT_RETENTION_DAYS,
+    ):
         if str(database_path) == ":memory:":
             raise ValueError("database_path must be a persistent file path; per-operation connections cannot share :memory:")
+        if (
+            isinstance(retention_days, bool)
+            or not isinstance(retention_days, int)
+            or retention_days < 1
+        ):
+            raise ValueError("retention_days must be an integer >= 1")
+        self.retention_days = retention_days
         self.database_path = Path(database_path)
         self.database_path.parent.mkdir(parents=True, exist_ok=True)
         self._database = str(self.database_path)
-        with self._connection() as connection:
+        connection = self._connect()
+        try:
             connection.execute("PRAGMA journal_mode=WAL")
-            connection.execute("PRAGMA synchronous=FULL")
-            connection.execute("PRAGMA foreign_keys=ON")
-            connection.executescript(
+            connection.execute("BEGIN IMMEDIATE")
+            try:
+                self._migrate(connection)
+                connection.commit()
+            except Exception:
+                connection.rollback()
+                raise
+        finally:
+            connection.close()
+
+    @staticmethod
+    def _migrate(connection: sqlite3.Connection) -> None:
+        """Apply schema migrations up to SCHEMA_VERSION, in order."""
+        version = connection.execute("PRAGMA user_version").fetchone()[0]
+        if version > SCHEMA_VERSION:
+            raise ValueError(
+                f"database schema version {version} is newer than this "
+                f"mesh-alerts understands ({SCHEMA_VERSION}); upgrade the service"
+            )
+        if version < 1:
+            for statement in (
                 """
                 CREATE TABLE IF NOT EXISTS cap_alerts (
                     sender TEXT NOT NULL,
@@ -185,20 +225,21 @@ class AlertStateStore:
                     lifecycle_state TEXT NOT NULL,
                     received_at TEXT NOT NULL,
                     PRIMARY KEY (sender, identifier)
-                );
-
+                )
+                """,
+                """
                 CREATE TABLE IF NOT EXISTS cap_references (
                     alert_sender TEXT NOT NULL,
                     alert_identifier TEXT NOT NULL,
                     referenced_sender TEXT NOT NULL,
                     referenced_identifier TEXT NOT NULL,
-                    referenced_sent TEXT,
                     PRIMARY KEY (
                         alert_sender, alert_identifier,
                         referenced_sender, referenced_identifier
                     )
-                );
-
+                )
+                """,
+                """
                 CREATE TABLE IF NOT EXISTS outbox (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     message_key TEXT NOT NULL UNIQUE,
@@ -214,20 +255,20 @@ class AlertStateStore:
                     created_at TEXT NOT NULL,
                     updated_at TEXT NOT NULL,
                     sent_at TEXT,
-                    last_error TEXT,
-                    priority_severity INTEGER NOT NULL DEFAULT 4,
-                    priority_urgency INTEGER NOT NULL DEFAULT 4
-                );
-
-                CREATE INDEX IF NOT EXISTS idx_outbox_pending
-                    ON outbox(status, created_at, id);
-                CREATE INDEX IF NOT EXISTS idx_alerts_active
-                    ON cap_alerts(active, expires_at);
-                """
-            )
-            # Databases created before referenced_sent existed need the column
-            # so a Cancel/Update seen before its Alert can be matched by the
-            # exact referenced sent timestamp when the Alert finally arrives.
+                    last_error TEXT
+                )
+                """,
+                "CREATE INDEX IF NOT EXISTS idx_outbox_pending "
+                "ON outbox(status, created_at, id)",
+                "CREATE INDEX IF NOT EXISTS idx_alerts_active "
+                "ON cap_alerts(active, expires_at)",
+            ):
+                connection.execute(statement)
+            connection.execute("PRAGMA user_version=1")
+            version = 1
+        if version < 2:
+            # referenced_sent: a Cancel/Update seen before its Alert is
+            # matched by the exact referenced sent timestamp (A2).
             reference_columns = {
                 row[1] for row in connection.execute("PRAGMA table_info(cap_references)")
             }
@@ -235,9 +276,9 @@ class AlertStateStore:
                 connection.execute(
                     "ALTER TABLE cap_references ADD COLUMN referenced_sent TEXT"
                 )
-            # Dispatch priority columns; backfill pending rows from the stored
-            # CAP payload so an upgrade does not reorder the existing queue
-            # as all-unknown. A corrupt payload keeps the unknown rank.
+            # Dispatch priority columns (M6); backfill from the stored CAP
+            # payload so an upgrade does not reorder the existing queue as
+            # all-unknown. A corrupt payload keeps the unknown rank.
             outbox_columns = {
                 row[1] for row in connection.execute("PRAGMA table_info(outbox)")
             }
@@ -273,6 +314,15 @@ class AlertStateStore:
                 "CREATE INDEX IF NOT EXISTS idx_outbox_dispatch "
                 "ON outbox(status, priority_severity, priority_urgency, created_at, id)"
             )
+            connection.execute(
+                "CREATE INDEX IF NOT EXISTS idx_cap_alerts_received "
+                "ON cap_alerts(received_at)"
+            )
+            connection.execute(
+                "CREATE INDEX IF NOT EXISTS idx_outbox_updated "
+                "ON outbox(updated_at)"
+            )
+            connection.execute("PRAGMA user_version=2")
 
     def _connect(self) -> sqlite3.Connection:
         connection = sqlite3.connect(
@@ -282,6 +332,9 @@ class AlertStateStore:
         )
         connection.row_factory = sqlite3.Row
         connection.execute("PRAGMA busy_timeout=30000")
+        # Durability promise holds for every connection, not only the
+        # initialization one (M5): synchronous is per-connection in SQLite.
+        connection.execute("PRAGMA synchronous=FULL")
         connection.execute("PRAGMA foreign_keys=ON")
         return connection
 
@@ -744,17 +797,81 @@ class AlertStateStore:
             if changed != 1:
                 raise ValueError("outbox item is not in uncertain state")
 
-    def list_outbox(self, *, status: str | None = None) -> list[dict[str, Any]]:
+    def list_outbox(
+        self,
+        *,
+        status: str | None = None,
+        limit: int | None = None,
+        offset: int = 0,
+    ) -> list[dict[str, Any]]:
+        """Outbox rows in id order, optionally filtered and paginated.
+
+        ``limit=None`` returns every matching row (operator status);
+        callers that only probe existence pass ``limit=1`` instead of
+        loading the whole table.
+        """
         if status is not None and status not in VALID_OUTBOX_STATES:
             raise ValueError(f"invalid outbox status: {status!r}")
+        if limit is not None and (
+            isinstance(limit, bool) or not isinstance(limit, int) or limit < 1
+        ):
+            raise ValueError("limit must be an integer >= 1 or None")
+        if isinstance(offset, bool) or not isinstance(offset, int) or offset < 0:
+            raise ValueError("offset must be an integer >= 0")
+        # Literal query per shape: SQL text never depends on data.
         with self._connection() as connection:
-            if status:
+            if status and limit is not None:
                 rows = connection.execute(
-                    "SELECT * FROM outbox WHERE status=? ORDER BY id", (status,)
+                    "SELECT * FROM outbox WHERE status=? ORDER BY id "
+                    "LIMIT ? OFFSET ?",
+                    (status, limit, offset),
+                ).fetchall()
+            elif status:
+                rows = connection.execute(
+                    "SELECT * FROM outbox WHERE status=? ORDER BY id "
+                    "LIMIT -1 OFFSET ?",
+                    (status, offset),
+                ).fetchall()
+            elif limit is not None:
+                rows = connection.execute(
+                    "SELECT * FROM outbox ORDER BY id LIMIT ? OFFSET ?",
+                    (limit, offset),
                 ).fetchall()
             else:
-                rows = connection.execute("SELECT * FROM outbox ORDER BY id").fetchall()
+                rows = connection.execute(
+                    "SELECT * FROM outbox ORDER BY id LIMIT -1 OFFSET ?",
+                    (offset,),
+                ).fetchall()
             return [dict(row) for row in rows]
+
+    def purge_expired_payloads(
+        self, *, now: datetime | None = None
+    ) -> dict[str, int]:
+        """Drop old payloads while preserving every deduplication key.
+
+        ``cap_alerts`` rows keep sender/identifier/sent/content_hash, so a
+        retransmitted old alert is still recognized as a duplicate; only
+        the stored JSON payload of inactive alerts is cleared. ``outbox``
+        rows keep message_key/status, so a packet is never re-enqueued;
+        only the text of finished (sent/failed) items is cleared.
+        Pending/sending/uncertain items are never touched: they may still
+        be delivered or await an operator decision.
+        """
+        now_dt = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
+        cutoff = (now_dt - timedelta(days=self.retention_days)).isoformat()
+        with self._transaction() as connection:
+            alerts = connection.execute(
+                """UPDATE cap_alerts SET payload_json='{}'
+                   WHERE received_at < ? AND active=0 AND payload_json <> '{}'""",
+                (cutoff,),
+            ).rowcount
+            outbox = connection.execute(
+                """UPDATE outbox SET message_text=''
+                   WHERE updated_at < ? AND status IN ('sent', 'failed')
+                     AND message_text <> ''""",
+                (cutoff,),
+            ).rowcount
+        return {"cap_alerts": alerts, "outbox": outbox}
 
     def get_alert(self, sender: str, identifier: str) -> dict[str, Any] | None:
         with self._connection() as connection:

@@ -5,8 +5,13 @@ import unittest
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
-from mesh_alerts.boundaries import MUNICIPALITIES, load_municipal_boundaries_from_geojson
+from mesh_alerts.config import load_config, municipality_map
+from mesh_alerts.region import municipal_boundaries_from_geojson
+
 from mesh_alerts.cap import XML_NAMESPACES, find_intersecting_municipalities
+
+# Configured municipalities via the production loader (M3: no hardcoded copy).
+MUNICIPALITIES = municipality_map(load_config("config.yaml"))
 
 FIXTURES = Path(__file__).parent / "fixtures"
 GEOJSON = FIXTURES / "ibge-sp-municipios-api.geojson"
@@ -29,7 +34,7 @@ class RealAlertGeometryTests(unittest.TestCase):
             raise RuntimeError("SHA-256 do snapshot IBGE não confere")
 
         geojson = json.loads(raw_geojson)
-        cls.boundaries = load_municipal_boundaries_from_geojson(geojson)
+        cls.boundaries = municipal_boundaries_from_geojson(geojson, MUNICIPALITIES)
         cls.municipality_names = {
             code: MUNICIPALITIES[code] for code in MUNICIPALITIES
         }

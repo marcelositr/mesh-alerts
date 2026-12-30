@@ -4,8 +4,11 @@ import urllib.error
 import xml.etree.ElementTree as ET
 from urllib.request import Request
 
-from mesh_alerts.region import avisos_poligonos_invalidos
-from mesh_alerts.boundaries import download_with_retries, _decompress_gzip_limited
+from mesh_alerts.region import (
+    _decompress_gzip_limited,
+    download_with_retries,
+    invalid_polygon_warnings,
+)
 
 CAP_NS = "urn:oasis:names:tc:emergency:cap:1.2"
 
@@ -18,7 +21,7 @@ class GeometryDiagnosticTests(unittest.TestCase):
             '</c:area></c:info></c:alert>'
         )
 
-        warnings = avisos_poligonos_invalidos(alert)
+        warnings = invalid_polygon_warnings(alert)
 
         self.assertEqual(len(warnings), 1)
         self.assertIn("anel não fechado", warnings[0])
@@ -32,7 +35,7 @@ class GeometryDiagnosticTests(unittest.TestCase):
             '</c:area></c:info></c:alert>'
         )
 
-        warnings = avisos_poligonos_invalidos(alert)
+        warnings = invalid_polygon_warnings(alert)
 
         self.assertEqual(len(warnings), 1)
         self.assertIn("não interpretável", warnings[0])
@@ -41,8 +44,8 @@ class GeometryDiagnosticTests(unittest.TestCase):
 
 class NetworkRetryTests(unittest.TestCase):
     def test_download_rejects_oversized_http_response(self):
-        with patch("mesh_alerts.boundaries.MAX_HTTP_RESPONSE_BYTES", 10):
-            with patch("mesh_alerts.boundaries.open_http_url") as open_url:
+        with patch("mesh_alerts.region.MAX_HTTP_RESPONSE_BYTES", 10):
+            with patch("mesh_alerts.region.open_http_url") as open_url:
                 response = open_url.return_value.__enter__.return_value
                 response.read.return_value = b"x" * 11
                 with self.assertRaisesRegex(ValueError, "excede o limite"):
@@ -56,7 +59,7 @@ class NetworkRetryTests(unittest.TestCase):
     def test_gzip_expansion_is_bounded(self):
         import gzip
 
-        with patch("mesh_alerts.boundaries.MAX_DECOMPRESSED_BYTES", 10):
+        with patch("mesh_alerts.region.MAX_DECOMPRESSED_BYTES", 10):
             with self.assertRaisesRegex(ValueError, "excede o limite"):
                 _decompress_gzip_limited(gzip.compress(b"x" * 100))
 
@@ -72,9 +75,9 @@ class NetworkRetryTests(unittest.TestCase):
                 return b"ok"
 
         with patch(
-            "mesh_alerts.boundaries.open_http_url",
+            "mesh_alerts.region.open_http_url",
             side_effect=[urllib.error.URLError("timed out"), Response()],
-        ) as urlopen, patch("mesh_alerts.boundaries.time.sleep"):
+        ) as urlopen, patch("mesh_alerts.region.time.sleep"):
             data = download_with_retries(Request("https://example.test"), "fonte de teste")
 
         self.assertEqual(data, b"ok")
@@ -82,9 +85,9 @@ class NetworkRetryTests(unittest.TestCase):
 
     def test_raises_after_all_retries_fail(self):
         with patch(
-            "mesh_alerts.boundaries.open_http_url",
+            "mesh_alerts.region.open_http_url",
             side_effect=urllib.error.URLError("timed out"),
-        ) as urlopen, patch("mesh_alerts.boundaries.time.sleep"):
+        ) as urlopen, patch("mesh_alerts.region.time.sleep"):
             with self.assertRaisesRegex(RuntimeError, "após 3 tentativas"):
                 download_with_retries(Request("https://example.test"), "fonte de teste")
 

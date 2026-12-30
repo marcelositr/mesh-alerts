@@ -285,10 +285,10 @@ class MeshAlertsServiceTests(unittest.TestCase):
                 return_value=({"Ituverava"}, 0),
             ):
                 alert_counts = process_feed(
-                    alert_root, store, {}, NOW, output_dir, "^all", region_uf="SP"
+                    alert_root, store, {}, NOW, output_dir, "^all", municipality_ufs_map={"Ituverava": "SP", "Guará": "SP"}
                 )
                 cancel_counts = process_feed(
-                    cancel_root, store, {}, NOW, output_dir, "^all", region_uf="SP"
+                    cancel_root, store, {}, NOW, output_dir, "^all", municipality_ufs_map={"Ituverava": "SP", "Guará": "SP"}
                 )
 
             self.assertEqual(alert_counts["queued"], 1)
@@ -316,14 +316,14 @@ class MeshAlertsServiceTests(unittest.TestCase):
                 return_value=({"Ituverava"}, 0),
             ):
                 first = process_feed(
-                    original, store, {}, NOW, output_dir, "^all", region_uf="SP"
+                    original, store, {}, NOW, output_dir, "^all", municipality_ufs_map={"Ituverava": "SP", "Guará": "SP"}
                 )
                 before = {
                     path.name: path.read_text(encoding="utf-8")
                     for path in output_dir.glob("*.txt")
                 }
                 second = process_feed(
-                    changed, store, {}, NOW, output_dir, "^all", region_uf="SP"
+                    changed, store, {}, NOW, output_dir, "^all", municipality_ufs_map={"Ituverava": "SP", "Guará": "SP"}
                 )
 
             after = {
@@ -344,8 +344,8 @@ class MeshAlertsServiceTests(unittest.TestCase):
                 "mesh_alerts.service.intersecting_municipalities_in_info",
                 return_value=({"Ituverava"}, 0),
             ):
-                first = process_feed(root, store, {}, NOW, output_dir, "^all", region_uf="SP")
-                second = process_feed(root, store, {}, NOW, output_dir, "^all", region_uf="SP")
+                first = process_feed(root, store, {}, NOW, output_dir, "^all", municipality_ufs_map={"Ituverava": "SP", "Guará": "SP"})
+                second = process_feed(root, store, {}, NOW, output_dir, "^all", municipality_ufs_map={"Ituverava": "SP", "Guará": "SP"})
 
             self.assertEqual(first["queued"], 1)
             self.assertEqual(second["duplicate"], 1)
@@ -389,7 +389,7 @@ class MeshAlertsServiceTests(unittest.TestCase):
             ), self.assertLogs("mesh-alerts", level="WARNING") as logs:
                 counts = process_feed(
                     root, store, {}, NOW, Path(directory) / "output", "^all",
-                    region_uf="SP",
+                    municipality_ufs_map={"Ituverava": "SP", "Guará": "SP"},
                 )
             self.assertEqual(counts["queued"], 2)
             self.assertEqual(counts["rejected"], 1)
@@ -427,7 +427,7 @@ class MeshAlertsServiceTests(unittest.TestCase):
             ):
                 counts = process_feed(
                     root, store, {}, NOW, Path(directory) / "output", "^all",
-                    region_uf="SP",
+                    municipality_ufs_map={"Ituverava": "SP", "Guará": "SP"},
                 )
             self.assertEqual(counts["queued"], 2)
             self.assertEqual(counts["rejected"], 1)
@@ -446,7 +446,7 @@ class MeshAlertsServiceTests(unittest.TestCase):
             ):
                 counts = process_feed(
                     root, store, {}, NOW, Path(directory) / "output", "^all",
-                    region_uf="SP",
+                    municipality_ufs_map={"Ituverava": "SP", "Guará": "SP"},
                 )
             self.assertEqual(counts["queued"], 1)
             self.assertEqual(counts["rejected_missing_identity"], 1)
@@ -464,7 +464,7 @@ class MeshAlertsServiceTests(unittest.TestCase):
                 ):
                     counts = process_feed(
                         root, store, {}, NOW, Path(directory) / "output", "^all",
-                        region_uf="SP",
+                        municipality_ufs_map={"Ituverava": "SP", "Guará": "SP"},
                     )
                 self.assertEqual(counts["queued"], 0)
                 self.assertEqual(counts["non_public"], 1)
@@ -490,10 +490,10 @@ class MeshAlertsServiceTests(unittest.TestCase):
                 private = _feed(_alert_entry(
                     "flip-1", "2026-10-22T11:00:00Z", scope="Private",
                 ))
-                first = process_feed(public, store, {}, NOW, output_dir, "^all", region_uf="SP")
-                second = process_feed(private, store, {}, NOW, output_dir, "^all", region_uf="SP")
+                first = process_feed(public, store, {}, NOW, output_dir, "^all", municipality_ufs_map={"Ituverava": "SP", "Guará": "SP"})
+                second = process_feed(private, store, {}, NOW, output_dir, "^all", municipality_ufs_map={"Ituverava": "SP", "Guará": "SP"})
                 pending_after_private = store.list_outbox(status="pending")
-                third = process_feed(public, store, {}, NOW, output_dir, "^all", region_uf="SP")
+                third = process_feed(public, store, {}, NOW, output_dir, "^all", municipality_ufs_map={"Ituverava": "SP", "Guará": "SP"})
             self.assertEqual(first["queued"], 1)
             self.assertEqual(second["non_public"], 1)
             self.assertEqual(pending_after_private, [])
@@ -537,7 +537,7 @@ class MeshAlertsServiceTests(unittest.TestCase):
         ):
             counts = process_feed(
                 self._multi_info_feed(infos), store, {}, NOW,
-                Path(directory.name) / "output", "^all", region_uf="SP",
+                Path(directory.name) / "output", "^all", municipality_ufs_map={"Ituverava": "SP", "Guará": "SP"},
             )
         return counts, store
 
@@ -609,10 +609,29 @@ class MeshAlertsServiceTests(unittest.TestCase):
             "durante a cheia dos rios da região.</instruction>"
             "</info>"
         )
-        messages = _make_messages(["Ituverava", "Guará"], info, region_uf="SP")
+        messages = _make_messages(["Ituverava", "Guará"], info, municipality_ufs={"Ituverava": "SP", "Guará": "SP"})
         self.assertGreaterEqual(len(messages), 3)
         for message in messages:
             self.assertLessEqual(len(message.encode("utf-8")), 220, message)
+
+    def test_city_labels_use_each_municipality_own_uf(self):
+        # Multi-UF region: the label must not stamp the region UF on a
+        # city from another state; a city without a known UF gets none.
+        info = ET.fromstring(
+            '<info xmlns="urn:oasis:names:tc:emergency:cap:1.2">'
+            "<headline>Chuva forte</headline><event>CHUVA</event>"
+            "<severity>Severe</severity><urgency>Expected</urgency>"
+            "<certainty>Likely</certainty></info>"
+        )
+        messages = _make_messages(
+            ["Ituverava", "Uberaba", "Cidade Sem UF"],
+            info,
+            municipality_ufs={"Ituverava": "SP", "Uberaba": "MG"},
+        )
+        self.assertEqual(
+            messages[0],
+            "MESH ALERTS | ITUVERAVA/SP, UBERABA/MG, CIDADE SEM UF",
+        )
 
 
 class BoundaryManagerTests(unittest.TestCase):

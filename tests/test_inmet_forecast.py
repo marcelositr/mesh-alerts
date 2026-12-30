@@ -6,7 +6,7 @@ from pathlib import Path
 
 import yaml
 
-from mesh_alerts.inmet_config import load_configuration
+from mesh_alerts.config import load_config
 from mesh_alerts.inmet import (
     ForecastUnavailableError,
     fetch_forecast,
@@ -108,12 +108,12 @@ class InmetForecastTests(unittest.TestCase):
         self.assertEqual(message, "ITUVERAVA/SP • NOITE | Céu claro")
 
     def test_local_date_uses_configured_brazil_timezone(self):
-        config = load_configuration()
+        config = load_config()
         utc_time = datetime(2026, 10, 23, 1, 30, tzinfo=timezone.utc)
         self.assertEqual(get_local_date(config, utc_time), date(2026, 10, 22))
 
     def test_config_has_six_unique_municipalities_and_expected_schedule(self):
-        config = load_configuration()
+        config = load_config()
         self.assertEqual(len(config["municipios"]), 6)
         self.assertEqual(
             config["inmet"]["horarios"],
@@ -124,7 +124,7 @@ class InmetForecastTests(unittest.TestCase):
         self.assertEqual(config["inmet"]["intervalo_entre_municipios_segundos"], 30)
 
     def test_config_rejects_message_interval_below_five_seconds(self):
-        config = load_configuration()
+        config = load_config()
         config["inmet"]["intervalo_entre_mensagens_segundos"] = 0
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "invalid.yaml"
@@ -132,30 +132,30 @@ class InmetForecastTests(unittest.TestCase):
             with self.assertRaisesRegex(
                 ValueError, "intervalo_entre_mensagens_segundos"
             ):
-                load_configuration(path)
+                load_config(path)
 
     def test_config_rejects_invalid_channel_index(self):
-        config = load_configuration()
+        config = load_config()
         config["inmet"]["canal"] = 8
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "invalid.yaml"
             path.write_text(yaml.safe_dump(config, allow_unicode=True), encoding="utf-8")
             with self.assertRaisesRegex(ValueError, "inmet.canal"):
-                load_configuration(path)
+                load_config(path)
 
     def test_config_rejects_invalid_schedule(self):
-        config = load_configuration()
+        config = load_config()
         config["inmet"]["horarios"]["13:00"] = "proxima-semana"
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "invalid.yaml"
             path.write_text(yaml.safe_dump(config, allow_unicode=True), encoding="utf-8")
-            with self.assertRaisesRegex(ValueError, "Período INMET inválido"):
-                load_configuration(path)
+            with self.assertRaisesRegex(ValueError, "Período inválido"):
+                load_config(path)
 
 
     def test_config_rejects_out_of_range_schedule_times(self):
         for invalid_time in ("24:00", "12:60", "29:85", "6:00"):
-            config = load_configuration()
+            config = load_config()
             config["inmet"]["horarios"][invalid_time] = "manha"
             with tempfile.TemporaryDirectory() as directory:
                 path = Path(directory) / "invalid.yaml"
@@ -164,7 +164,7 @@ class InmetForecastTests(unittest.TestCase):
                     encoding="utf-8",
                 )
                 with self.assertRaisesRegex(ValueError, "Horário inválido"):
-                    load_configuration(path)
+                    load_config(path)
 
 
 if __name__ == "__main__":

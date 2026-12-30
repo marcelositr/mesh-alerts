@@ -14,13 +14,13 @@ No serviço contínuo, `service.py` usa o mesmo processamento regional, registra
 
 ### Saída do serviço CAP
 
-1. `state.py` mantém o estado dos alertas e a fila de saída em SQLite.
+1. `state.py` mantém o estado dos alertas e a fila de saída em SQLite, com migrações versionadas (`PRAGMA user_version`), `synchronous=FULL` em todas as conexões e retenção de payloads por `servico.retencao_payload_dias` (padrão: 90 dias, aplicada na inicialização e diariamente) que preserva as chaves de deduplicação.
 2. `service.py` grava mensagens preparadas no diretório de saída configurado e despacha itens pendentes pelo transporte TCP do Meshtastic, no máximo `servico.max_mensagens_por_ciclo` por ciclo (padrão: 5), em ordem de severidade/urgência do CAP e depois idade. `intervalo_entre_mensagens_segundos` tem piso validado de 5 segundos. Como `sendText()` apenas enfileira o pacote, o serviço mantém a interface aberta e aguarda o intervalo configurado após cada envio, inclusive o último, antes de fechar a conexão.
 3. `wantAck` fica desligado no canal público: `sent` significa aceito pelo nó local via TCP, não entregue na malha. Quando o resultado de uma tentativa de envio fica incerto, o item é registrado como incerto e não é reenviado silenciosamente. Isso reduz duplicações, mas não garante entrega exatamente uma vez. Pendentes/incertos aparecem no log de cada ciclo e em `mesh-alerts-service --status` (com idade); a resolução manual é `--resolve-uncertain ID --resolution sent|retry`. Boletins INMET em `failed`/`reserved` têm o equivalente `mesh-alerts-inmet --resolve-bulletin DATA PERIODO CODIGO_IBGE --resolution sent|retry`.
 
 ### Previsão INMET
 
-1. `inmet_config.py` carrega e valida a configuração dos municípios e dos horários.
+1. `config.py` é o loader único de configuração (CAP e INMET): mesmos padrões e mesma validação (URL HTTPS, fuso horário, `uf` por município, intervalos e tetos de timeout/tentativas); chave desconhecida dentro de uma seção é erro, não padrão silencioso.
 2. `inmet.py` consulta a API de previsão do INMET e formata cada boletim em uma única linha: município/UF, período, resumo, temperaturas máxima/mínima, umidades máxima/mínima e intensidade do vento.
 3. `inmet_scheduler.py` controla os horários e o estado persistente dos boletins. A reserva de cada boletim é atômica (`INSERT ... ON CONFLICT DO NOTHING`), então dois agendadores no mesmo banco não duplicam nem quebram. Falha de transporte é retryable com limite de 3 tentativas (estado `unavailable` enquanto restam tentativas, depois `failed` para resolução manual); falha de preparo libera a reserva sem consumir tentativa.
 4. `inmet_cli.py` oferece execução pontual ou contínua. A simulação é o padrão; a transmissão exige `--send` e um host TCP. No `--loop --send`, a `TCPInterface` é criada sob demanda e reconectada com backoff (1s, 2s; até 3 tentativas por mensagem) quando o nó cai, em vez de condenar os boletins seguintes. O agendador aguarda `inmet.intervalo_entre_mensagens_segundos` após cada envio; o intervalo total entre municípios continua respeitando `inmet.intervalo_entre_municipios_segundos`.
@@ -34,12 +34,11 @@ O projeto usa o INMET para **previsão do tempo**, não para receber alertas met
 
 | Módulo | Responsabilidade |
 | --- | --- |
-| [`config.py`](../src/mesh_alerts/config.py) | Carregar e validar a configuração geral. |
+| [`config.py`](../src/mesh_alerts/config.py) | Loader único de configuração do CAP e do INMET. |
 | [`cap.py`](../src/mesh_alerts/cap.py) | Interpretar alertas CAP, tempos, referências e geometrias. |
 | [`region.py`](../src/mesh_alerts/region.py) | Obter o feed, carregar limites municipais e validar interseções. |
 | [`service.py`](../src/mesh_alerts/service.py) | Orquestrar o serviço CAP e o envio TCP. |
 | [`state.py`](../src/mesh_alerts/state.py) | Persistir estado dos alertas e fila de saída. |
-| [`inmet_config.py`](../src/mesh_alerts/inmet_config.py) | Validar configuração específica do INMET. |
 | [`inmet.py`](../src/mesh_alerts/inmet.py) | Consultar e formatar previsões. |
 | [`inmet_scheduler.py`](../src/mesh_alerts/inmet_scheduler.py) | Controlar agenda e estado dos boletins. |
 | [`inmet_cli.py`](../src/mesh_alerts/inmet_cli.py) | Expor os comandos de boletins INMET. |

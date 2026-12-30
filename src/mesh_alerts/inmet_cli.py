@@ -9,7 +9,7 @@ import time
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 
-from .inmet_config import load_configuration
+from .config import ConfigError, load_config
 from .inmet_scheduler import (
     process_bulletin, get_due_schedule_slot, list_bulletin_status, resolve_bulletin,
 )
@@ -188,7 +188,10 @@ def main(argv=None) -> int:
         ))
         return 0
 
-    config = load_configuration(args.config)
+    try:
+        config = load_config(args.config)
+    except ConfigError as exc:
+        raise SystemExit(f"Configuração inválida: {exc}") from exc
     channel_index = args.channel_index if args.channel_index is not None else config["inmet"]["canal"]
     if not 0 <= channel_index <= 7:
         parser.error("--channel-index/inmet.canal deve estar entre 0 e 7")

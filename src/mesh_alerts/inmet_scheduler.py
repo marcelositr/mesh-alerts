@@ -37,6 +37,8 @@ def _connect(database: str | Path) -> sqlite3.Connection:
     path.parent.mkdir(parents=True, exist_ok=True)
     connection = sqlite3.connect(path, timeout=30)
     connection.execute("PRAGMA busy_timeout=30000")
+    # Same durability as the CAP store, on every connection (M5).
+    connection.execute("PRAGMA synchronous=FULL")
     connection.execute(
         """CREATE TABLE IF NOT EXISTS inmet_bulletins (
             local_date TEXT NOT NULL,
@@ -57,6 +59,9 @@ def _connect(database: str | Path) -> sqlite3.Connection:
             "ALTER TABLE inmet_bulletins "
             "ADD COLUMN attempts INTEGER NOT NULL DEFAULT 0"
         )
+    # Formal schema version (M5): v1 is the table above including attempts.
+    if connection.execute("PRAGMA user_version").fetchone()[0] < 1:
+        connection.execute("PRAGMA user_version=1")
     connection.commit()
     return connection
 

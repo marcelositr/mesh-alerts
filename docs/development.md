@@ -11,7 +11,7 @@ python -m pip install --upgrade pip
 python -m pip install -e .
 ```
 
-As dependências diretas são declaradas em [`pyproject.toml`](../pyproject.toml) e também listadas em [`requirements.txt`](../requirements.txt). O pacote instala os comandos `mesh-alerts-validate`, `mesh-alerts-service` e `mesh-alerts-inmet`.
+As dependências diretas são declaradas só em [`pyproject.toml`](../pyproject.toml), fonte única (o `requirements.txt` duplicado foi removido na auditoria de 2026-12-30); o `pip-audit` da CI audita o ambiente instalado a partir dele. O pacote instala os comandos `mesh-alerts-validate`, `mesh-alerts-service` e `mesh-alerts-inmet`.
 
 ## Testes locais
 
@@ -41,7 +41,7 @@ Esses checks devem ser confirmados como obrigatórios nas regras da branch princ
 
 ## Releases e dependências
 
-O workflow [`release.yml`](../.github/workflows/release.yml) é acionado por tags cujo nome começa com `v`. Na própria revisão apontada pela tag, ele executa testes em Python 3.10 a 3.13, Ruff, Bandit, pip-audit, actionlint, zizmor e Gitleaks. A publicação só começa quando os testes e a auditoria de segurança passam. Depois, constrói wheel e distribuição de fontes com a versão derivada da tag e anexa os artefatos a uma GitHub Release. Tags contendo `alpha`, `beta` ou `rc`, sem diferenciar maiúsculas de minúsculas, geram releases marcadas como pré-lançamento. Esse fluxo publica na GitHub Release, não no PyPI.
+O workflow [`release.yml`](../.github/workflows/release.yml) é acionado por tags cujo nome começa com `v`. Na própria revisão apontada pela tag, ele executa testes em Python 3.10 a 3.13, Ruff, Bandit, pip-audit, actionlint, zizmor e Gitleaks. A publicação só começa quando os testes e a auditoria de segurança passam. Depois, constrói wheel e distribuição de fontes e anexa os artefatos a uma GitHub Release. A versão tem fonte única: `mesh_alerts.__version__` em `src/mesh_alerts/__init__.py`, lida pelo `pyproject.toml` via dynamic version do setuptools; o workflow de release reescreve essa linha a partir da tag (`vX.Y.Z`, com sufixo opcional de pré-lançamento) antes de compilar, então o pacote publicado sempre carrega a versão da tag. Após uma release, atualize `__version__` no repositório para a próxima versão de desenvolvimento. Tags contendo `alpha`, `beta` ou `rc`, sem diferenciar maiúsculas de minúsculas, geram releases marcadas como pré-lançamento. Esse fluxo publica na GitHub Release, não no PyPI.
 
 O arquivo [`dependabot.yml`](../.github/dependabot.yml) agenda atualizações semanais para dependências Python e GitHub Actions. Os PRs gerados pelo Dependabot ainda devem passar pelos mesmos checks de CI.
 

@@ -1,5 +1,13 @@
 #!/usr/bin/env python3
-"""Valida alertas CAP contra os municípios definidos em config.yaml."""
+"""Valida alertas CAP contra os municípios definidos em config.yaml.
+
+Internal names are English; operator-facing messages stay in Portuguese.
+This module is the single implementation for downloading the CAP feed and
+the IBGE municipal mesh (the former duplicate ``boundaries.py`` was removed
+in the 2026-12-30 audit, finding M3).
+"""
+
+from __future__ import annotations
 
 import argparse
 import gzip
@@ -9,17 +17,26 @@ import sys
 import time
 import urllib.error
 import urllib.request
-
-from .http_utils import open_http_url, validate_http_url
-from defusedxml import ElementTree as ET
+import xml.etree.ElementTree as XmlTree
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import Any
 
+from defusedxml import ElementTree as ET
 from shapely.geometry import Polygon, shape
+from shapely.geometry.base import BaseGeometry
 from shapely.validation import explain_validity
 
+from .cap import (
+    NS,
+    active_alert_entries,
+    info_is_current,
+    intersecting_municipalities,
+    polygon_from_cap,
+)
+from . import __version__
 from .config import ConfigError, load_config, municipality_map
-from .cap import NS, active_alert_entries, info_is_current, intersecting_municipalities, polygon_from_cap
+from .http_utils import open_http_url, validate_http_url
 
 # The national IDAP feed can exceed 16 MiB even when gzip is requested.
 # Keep the network body bounded and aligned with the decompression ceiling.
@@ -31,8 +48,11 @@ MAX_HTTP_RESPONSE_BYTES = 64 * 1024 * 1024
 MAX_LOCAL_FILE_BYTES = 16 * 1024 * 1024
 MAX_DECOMPRESSED_BYTES = 64 * 1024 * 1024
 
+MunicipalityNames = dict[str, str]
+MunicipalBoundaries = dict[str, BaseGeometry]
 
-def _read_file_limited(path, max_bytes=None) -> bytes:
+
+def _read_file_limited(path: str | Path, max_bytes: int | None = None) -> bytes:
     """Read a local input file with the current configured byte limit."""
     if max_bytes is None:
         max_bytes = MAX_LOCAL_FILE_BYTES
@@ -54,101 +74,126 @@ def _decompress_gzip_limited(data: bytes) -> bytes:
     return result
 
 
-def _default_municipalities():
+def _default_municipalities() -> MunicipalityNames:
     """Load defaults only when a caller actually needs them."""
     return municipality_map(load_config())
 
 
-def baixar_com_retentativas(request, descricao, tentativas=3, timeout=25):
-    ultimo_erro = None
-    for tentativa in range(1, tentativas + 1):
+def download_with_retries(
+    request: urllib.request.Request,
+    description: str,
+    attempts: int = 3,
+    timeout: float = 25,
+) -> bytes:
+    """Download an external resource with retries for transient failures."""
+    last_error: Exception | None = None
+    for attempt in range(1, attempts + 1):
         try:
             with open_http_url(request, timeout=timeout) as response:
                 data = response.read(MAX_HTTP_RESPONSE_BYTES + 1)
                 if len(data) > MAX_HTTP_RESPONSE_BYTES:
                     raise ValueError(
-                        f"Resposta de {descricao} excede o limite de "
+                        f"Resposta de {description} excede o limite de "
                         f"{MAX_HTTP_RESPONSE_BYTES} bytes"
                     )
                 return data
         except (urllib.error.URLError, TimeoutError, OSError) as exc:
-            ultimo_erro = exc
-            if tentativa == tentativas:
+            last_error = exc
+            if attempt == attempts:
                 break
-            espera = 2 ** tentativa
+            delay = 2 ** attempt
             print(
-                f"Aviso: falha ao consultar {descricao} "
-                f"(tentativa {tentativa}/{tentativas}): {exc}; nova tentativa em {espera}s",
+                f"Aviso: falha ao consultar {description} "
+                f"(tentativa {attempt}/{attempts}): {exc}; nova tentativa em {delay}s",
                 file=sys.stderr,
             )
-            time.sleep(espera)
+            time.sleep(delay)
     raise RuntimeError(
-        f"não foi possível consultar {descricao} após {tentativas} tentativas: {ultimo_erro}"
-    ) from ultimo_erro
+        f"não foi possível consultar {description} após {attempts} tentativas: {last_error}"
+    ) from last_error
 
 
-def limites_municipais_do_geojson(geojson, municipios=None):
-    municipios = municipios or _default_municipalities()
+def municipal_boundaries_from_geojson(
+    geojson: dict[str, Any],
+    municipalities: MunicipalityNames | None = None,
+) -> MunicipalBoundaries:
+    """Extract and validate the configured municipal boundaries from GeoJSON."""
+    municipalities = municipalities or _default_municipalities()
     if not isinstance(geojson, dict) or geojson.get("type") != "FeatureCollection":
         raise RuntimeError("Resposta do IBGE não é um GeoJSON FeatureCollection")
     features = geojson.get("features")
     if not isinstance(features, list):
         raise RuntimeError("GeoJSON do IBGE não contém uma lista de features")
-    limites = {}
+    boundaries: MunicipalBoundaries = {}
     for feature in features:
         if not isinstance(feature, dict):
             continue
-        props = feature.get("properties") or {}
-        if not isinstance(props, dict):
+        properties = feature.get("properties") or {}
+        if not isinstance(properties, dict):
             continue
-        codigo = str(props.get("codarea", props.get("CD_MUN", props.get("id", ""))))
-        if codigo not in municipios:
+        code = str(properties.get("codarea", properties.get("CD_MUN", properties.get("id", ""))))
+        if code not in municipalities:
             continue
         geometry_data = feature.get("geometry")
         if not geometry_data:
-            raise RuntimeError(f"Geometria ausente para {municipios[codigo]}")
+            raise RuntimeError(f"Geometria ausente para {municipalities[code]}")
         try:
             geometry = shape(geometry_data)
         except Exception as exc:
-            raise RuntimeError(f"Geometria inválida para {municipios[codigo]}") from exc
+            raise RuntimeError(f"Geometria inválida para {municipalities[code]}") from exc
         if geometry.is_empty or not geometry.is_valid:
-            raise RuntimeError(f"Geometria vazia ou inválida para {municipios[codigo]}")
-        limites[codigo] = geometry
-    if len(limites) != len(municipios):
-        faltam = [nome for code, nome in municipios.items() if code not in limites]
+            raise RuntimeError(f"Geometria vazia ou inválida para {municipalities[code]}")
+        boundaries[code] = geometry
+    if len(boundaries) != len(municipalities):
+        missing = [name for code, name in municipalities.items() if code not in boundaries]
         raise RuntimeError(
-            f"Malha municipal incompleta ({len(limites)}/{len(municipios)}). "
-            f"Municípios não identificados: {', '.join(faltam)}"
+            f"Malha municipal incompleta ({len(boundaries)}/{len(municipalities)}). "
+            f"Municípios não identificados: {', '.join(missing)}"
         )
-    return limites
+    return boundaries
 
 
-def carregar_feed(caminho=None, feed_url=None, timeout=25, tentativas=3):
-    if caminho:
-        data = _read_file_limited(caminho)
+def load_cap_feed(
+    path: str | Path | None = None,
+    feed_url: str | None = None,
+    timeout: float = 25,
+    attempts: int = 3,
+) -> XmlTree.Element:
+    """Load the CAP feed from a local file or the configured HTTPS source."""
+    if path:
+        data = _read_file_limited(path)
     else:
         selected_feed_url = feed_url or load_config()["fontes"]["feed_cap"]
         validate_http_url(selected_feed_url)
         request = urllib.request.Request(
             selected_feed_url,
             headers={
-                "User-Agent": "mesh-alerts/0.1",
+                "User-Agent": f"mesh-alerts/{__version__}",
                 "Accept-Encoding": "gzip",
             },
         )
-        data = baixar_com_retentativas(request, "feed CAP", tentativas=tentativas, timeout=timeout)
-    if data[:2] == bytes((0x1f, 0x8b)):
+        data = download_with_retries(
+            request, "feed CAP", attempts=attempts, timeout=timeout
+        )
+    if data[:2] == bytes((0x1F, 0x8B)):
         data = _decompress_gzip_limited(data)
     return ET.fromstring(data)
 
 
-def carregar_limites(municipios, base_url, timeout=12, tentativas=2, cache_path=None):
+def load_municipal_boundaries(
+    municipalities: MunicipalityNames,
+    base_url: str,
+    timeout: float = 12,
+    attempts: int = 2,
+    cache_path: str | Path | None = None,
+) -> MunicipalBoundaries:
+    """Download the IBGE municipal mesh, optionally refreshing the local cache."""
     base_url = base_url.rstrip("/")
     validate_http_url(base_url)
-    features = []
+    features: list[Any] = []
 
     if base_url.endswith("/municipios"):
-        state_codes = sorted({codigo[:2] for codigo in municipios})
+        state_codes = sorted({code[:2] for code in municipalities})
         state_base_url = base_url[: -len("/municipios")] + "/estados"
         for state_code in state_codes:
             url = (
@@ -158,15 +203,15 @@ def carregar_limites(municipios, base_url, timeout=12, tentativas=2, cache_path=
                 "&qualidade=minima"
             )
             request = urllib.request.Request(
-                url, headers={"User-Agent": "mesh-alerts/0.1"}
+                url, headers={"User-Agent": f"mesh-alerts/{__version__}"}
             )
-            data = baixar_com_retentativas(
+            data = download_with_retries(
                 request,
                 f"malhas municipais da UF {state_code}",
-                tentativas=tentativas,
+                attempts=attempts,
                 timeout=timeout,
             )
-            if data[:2] == bytes((0x1f, 0x8b)):
+            if data[:2] == bytes((0x1F, 0x8B)):
                 data = _decompress_gzip_limited(data)
             geojson = json.loads(data.decode("utf-8"))
             if not isinstance(geojson, dict) or geojson.get("type") != "FeatureCollection":
@@ -180,34 +225,34 @@ def carregar_limites(municipios, base_url, timeout=12, tentativas=2, cache_path=
                 )
             features.extend(state_features)
     else:
-        for codigo, nome in municipios.items():
-            url = f"{base_url}/{codigo}?formato=application/vnd.geo+json&qualidade=minima"
+        for code, name in municipalities.items():
+            url = f"{base_url}/{code}?formato=application/vnd.geo+json&qualidade=minima"
             request = urllib.request.Request(
-                url, headers={"User-Agent": "mesh-alerts/0.1"}
+                url, headers={"User-Agent": f"mesh-alerts/{__version__}"}
             )
-            data = baixar_com_retentativas(
+            data = download_with_retries(
                 request,
-                f"malha municipal de {nome}",
-                tentativas=tentativas,
+                f"malha municipal de {name}",
+                attempts=attempts,
                 timeout=timeout,
             )
-            if data[:2] == bytes((0x1f, 0x8b)):
+            if data[:2] == bytes((0x1F, 0x8B)):
                 data = _decompress_gzip_limited(data)
             geojson = json.loads(data.decode("utf-8"))
             if not isinstance(geojson, dict):
-                raise RuntimeError(f"Resposta GeoJSON inválida para {nome}")
+                raise RuntimeError(f"Resposta GeoJSON inválida para {name}")
             if geojson.get("type") == "FeatureCollection":
                 municipal_features = geojson.get("features")
                 if not isinstance(municipal_features, list):
-                    raise RuntimeError(f"GeoJSON sem lista de features para {nome}")
+                    raise RuntimeError(f"GeoJSON sem lista de features para {name}")
                 features.extend(municipal_features)
             elif geojson.get("type") == "Feature":
                 features.append(geojson)
             else:
-                raise RuntimeError(f"Resposta do IBGE não é GeoJSON para {nome}")
+                raise RuntimeError(f"Resposta do IBGE não é GeoJSON para {name}")
 
     geojson = {"type": "FeatureCollection", "features": features}
-    boundaries = limites_municipais_do_geojson(geojson, municipios)
+    boundaries = municipal_boundaries_from_geojson(geojson, municipalities)
 
     if cache_path is not None:
         selected_features = []
@@ -220,7 +265,7 @@ def carregar_limites(municipios, base_url, timeout=12, tentativas=2, cache_path=
             code = str(
                 properties.get("codarea", properties.get("CD_MUN", properties.get("id", "")))
             )
-            if code in municipios:
+            if code in municipalities:
                 selected_features.append(feature)
         cache_geojson = {"type": "FeatureCollection", "features": selected_features}
         cache_file = Path(cache_path)
@@ -242,18 +287,27 @@ def carregar_limites(municipios, base_url, timeout=12, tentativas=2, cache_path=
     return boundaries
 
 
-def carregar_limites_de_arquivo(caminho, municipios):
+def load_municipal_boundaries_from_file(
+    path: str | Path, municipalities: MunicipalityNames
+) -> MunicipalBoundaries:
+    """Load and validate the municipal mesh from a local GeoJSON file."""
     try:
-        geojson = json.loads(_read_file_limited(caminho).decode("utf-8"))
+        geojson = json.loads(_read_file_limited(path).decode("utf-8"))
     except (OSError, UnicodeDecodeError, ValueError) as exc:
-        raise RuntimeError(f"não foi possível ler a malha municipal local {caminho}: {exc}") from exc
-    return limites_municipais_do_geojson(geojson, municipios)
+        raise RuntimeError(
+            f"não foi possível ler a malha municipal local {path}: {exc}"
+        ) from exc
+    return municipal_boundaries_from_geojson(geojson, municipalities)
 
 
-def carregar_limites_com_cache(
-    municipios, base_url, cache_path, timeout=12, tentativas=2,
-    max_cache_age_days=MAX_BOUNDARY_CACHE_AGE_DAYS,
-):
+def load_municipal_boundaries_with_cache(
+    municipalities: MunicipalityNames,
+    base_url: str,
+    cache_path: str | Path,
+    timeout: float = 12,
+    attempts: int = 2,
+    max_cache_age_days: int = MAX_BOUNDARY_CACHE_AGE_DAYS,
+) -> tuple[MunicipalBoundaries, bool, str | None]:
     """Load current IBGE boundaries, falling back to a validated local cache.
 
     The fallback cache is only used while younger than
@@ -263,11 +317,11 @@ def carregar_limites_com_cache(
     if max_cache_age_days < 1:
         raise ValueError("max_cache_age_days deve ser >= 1")
     try:
-        boundaries = carregar_limites(
-            municipios,
+        boundaries = load_municipal_boundaries(
+            municipalities,
             base_url,
             timeout=timeout,
-            tentativas=tentativas,
+            attempts=attempts,
             cache_path=cache_path,
         )
         return boundaries, False, None
@@ -283,7 +337,7 @@ def carregar_limites_com_cache(
                 f"a idade máxima de {max_cache_age_days} dias: {cache_file}"
             ) from live_error
         try:
-            boundaries = carregar_limites_de_arquivo(cache_file, municipios)
+            boundaries = load_municipal_boundaries_from_file(cache_file, municipalities)
         except Exception as cache_error:
             raise RuntimeError(
                 f"IBGE indisponível ({live_error}) e cache municipal inválido "
@@ -291,81 +345,98 @@ def carregar_limites_com_cache(
             ) from live_error
         return boundaries, True, str(live_error)
 
-def avisos_poligonos_invalidos(alert, now=None):
-    avisos = []
-    numero = 0
+
+def invalid_polygon_warnings(
+    alert: XmlTree.Element, now: datetime | None = None
+) -> list[str]:
+    """Operator warnings (Portuguese) about malformed CAP polygons."""
+    warnings: list[str] = []
+    number = 0
     for info in alert.findall("c:info", NS):
         if now is not None and not info_is_current(info, now)[0]:
             continue
         for node in info.findall(".//c:polygon", NS):
-            numero += 1
-            coords = []
+            number += 1
+            coordinates: list[tuple[float, float]] = []
             try:
                 pairs = (node.text or "").split()
                 if len(pairs) < 3:
                     raise ValueError("menos de três pares de coordenadas")
                 for pair in pairs:
-                    partes = pair.split(",")
-                    if len(partes) != 2:
+                    parts = pair.split(",")
+                    if len(parts) != 2:
                         raise ValueError("par de coordenadas inválido")
-                    lat, lon = (float(parte) for parte in partes)
-                    if not (-90 <= lat <= 90 and -180 <= lon <= 180):
+                    latitude, longitude = (float(part) for part in parts)
+                    if not (-90 <= latitude <= 90 and -180 <= longitude <= 180):
                         raise ValueError("coordenada fora dos limites WGS84")
-                    coords.append((lon, lat))
-                if coords[0] != coords[-1]:
-                    coords.append(coords[0])
-                    avisos.append(
-                        f"polígono CAP #{numero}: anel não fechado; "
+                    coordinates.append((longitude, latitude))
+                if coordinates[0] != coordinates[-1]:
+                    coordinates.append(coordinates[0])
+                    warnings.append(
+                        f"polígono CAP #{number}: anel não fechado; "
                         "fechamento automático aplicado"
                     )
-                original = Polygon(coords)
+                original = Polygon(coordinates)
             except (ValueError, TypeError) as exc:
-                avisos.append(f"polígono CAP #{numero} não interpretável ({exc}); geometria ignorada")
+                warnings.append(
+                    f"polígono CAP #{number} não interpretável ({exc}); geometria ignorada"
+                )
                 continue
             if not original.is_valid:
                 repaired = polygon_from_cap(node.text or "")
                 if repaired is None:
-                    avisos.append(
-                        f"polígono CAP #{numero} inválido ({explain_validity(original)}); "
+                    warnings.append(
+                        f"polígono CAP #{number} inválido ({explain_validity(original)}); "
                         "reparo falhou e geometria foi ignorada"
                     )
                 else:
-                    avisos.append(
-                        f"polígono CAP #{numero} inválido ({explain_validity(original)}); "
+                    warnings.append(
+                        f"polígono CAP #{number} inválido ({explain_validity(original)}); "
                         "geometria reparada com make_valid"
                     )
             elif original.is_empty or original.area == 0:
-                avisos.append(f"polígono CAP #{numero} degenerado; geometria ignorada")
-    return avisos
+                warnings.append(f"polígono CAP #{number} degenerado; geometria ignorada")
+    return warnings
 
 
-def avisos_metadados_geograficos(alert, municipios=None):
-    municipios = municipios or municipality_map(load_config())
-    ufs_monitoradas = {codigo[:2] for codigo in municipios}
-    avisos = []
+def geographic_metadata_warnings(
+    alert: XmlTree.Element, municipalities: MunicipalityNames | None = None
+) -> list[str]:
+    """Operator warnings (Portuguese) about CAP geocodes outside the region."""
+    municipalities = municipalities or municipality_map(load_config())
+    monitored_state_codes = {code[:2] for code in municipalities}
+    warnings: list[str] = []
     for area in alert.findall(".//c:area", NS):
-        area_desc = area.findtext("c:areaDesc", default="", namespaces=NS).strip()
-        codigos = []
+        area_description = area.findtext(
+            "c:areaDesc", default="", namespaces=NS
+        ).strip()
+        codes: list[str] = []
         for geocode in area.findall("c:geocode", NS):
-            nome = geocode.findtext("c:valueName", default="", namespaces=NS).strip()
-            valor = geocode.findtext("c:value", default="", namespaces=NS).strip()
-            if nome.upper() == "IBGE" and valor.isdigit() and len(valor) >= 2:
-                codigos.append(valor)
-        ufs_codificadas = {codigo[:2] for codigo in codigos}
-        if codigos and ufs_codificadas.isdisjoint(ufs_monitoradas):
-            avisos.append(
-                f"metadados administrativos: areaDesc={area_desc or 'não informado'}; "
-                f"códigos IBGE={', '.join(codigos)} apontam para UFs fora do conjunto "
-                f"monitorado ({', '.join(sorted(ufs_monitoradas))}); isso não invalida "
+            value_name = geocode.findtext("c:valueName", default="", namespaces=NS).strip()
+            value = geocode.findtext("c:value", default="", namespaces=NS).strip()
+            if value_name.upper() == "IBGE" and value.isdigit() and len(value) >= 2:
+                codes.append(value)
+        encoded_state_codes = {code[:2] for code in codes}
+        if codes and encoded_state_codes.isdisjoint(monitored_state_codes):
+            warnings.append(
+                f"metadados administrativos: areaDesc={area_description or 'não informado'}; "
+                f"códigos IBGE={', '.join(codes)} apontam para UFs fora do conjunto "
+                f"monitorado ({', '.join(sorted(monitored_state_codes))}); isso não invalida "
                 "a interseção geométrica com municípios vizinhos"
             )
-    return avisos
+    return warnings
 
 
-def main(argv=None):
-    parser = argparse.ArgumentParser(description="Cruza alertas CAP com os municípios configurados.")
+def main(argv: list[str] | None = None) -> None:
+    """CLI: cross-check CAP alerts against the configured municipalities."""
+    parser = argparse.ArgumentParser(
+        description="Cruza alertas CAP com os municípios configurados."
+    )
     parser.add_argument("--config", default="config.yaml", help="arquivo YAML de configuração")
-    parser.add_argument("--feed", help="caminho para um XML CAP local; sem esta opção, consulta a fonte configurada")
+    parser.add_argument(
+        "--feed",
+        help="caminho para um XML CAP local; sem esta opção, consulta a fonte configurada",
+    )
     parser.add_argument(
         "--boundaries",
         help="caminho para um GeoJSON municipal local; sem esta opção, consulta o IBGE",
@@ -375,73 +446,84 @@ def main(argv=None):
         config = load_config(args.config)
     except ConfigError as exc:
         raise SystemExit(f"Configuração inválida: {exc}") from exc
-    municipios = municipality_map(config)
-    fontes, servico = config["fontes"], config["servico"]
+    municipalities = municipality_map(config)
+    sources, service = config["fontes"], config["servico"]
     try:
-        root = carregar_feed(
-            args.feed, fontes["feed_cap"], servico["timeout_http_segundos"], servico["tentativas_feed"]
+        root = load_cap_feed(
+            args.feed,
+            sources["feed_cap"],
+            timeout=service["timeout_http_segundos"],
+            attempts=service["tentativas_feed"],
         )
     except (ET.ParseError, OSError, ValueError, RuntimeError) as exc:
-        fonte = args.feed if args.feed else fontes["feed_cap"]
-        raise SystemExit(f"Não foi possível carregar o feed CAP ({fonte}): {exc}") from exc
+        source = args.feed if args.feed else sources["feed_cap"]
+        raise SystemExit(f"Não foi possível carregar o feed CAP ({source}): {exc}") from exc
     try:
         if args.boundaries:
-            limites = carregar_limites_de_arquivo(args.boundaries, municipios)
+            boundaries = load_municipal_boundaries_from_file(args.boundaries, municipalities)
         else:
-            limites = carregar_limites(
-                municipios, fontes["malhas_ibge"], timeout=servico["timeout_http_segundos"],
-                tentativas=servico["tentativas_malha_ibge"],
+            boundaries = load_municipal_boundaries(
+                municipalities,
+                sources["malhas_ibge"],
+                timeout=service["timeout_http_segundos"],
+                attempts=service["tentativas_malha_ibge"],
             )
     except Exception as exc:
         source = f"arquivo local {args.boundaries}" if args.boundaries else "IBGE"
         raise SystemExit(f"Falha ao carregar limites municipais ({source}): {exc}") from exc
 
-    agora = datetime.now(timezone.utc)
+    now = datetime.now(timezone.utc)
     entries = root.findall("a:entry", NS)
-    alertas, expirados = active_alert_entries(root, agora)
-    achados, avisos_por_alerta = {}, {}
-    diagnosticos_geometria = []
-    circulos = alertas_com_geometria_problemática = total_geometrias_problematicas = 0
-    for entry, alert in alertas:
-        ident = alert.findtext("c:identifier", default="sem-id", namespaces=NS)
-        titulo = entry.findtext("a:title", default="Sem título", namespaces=NS)
-        avisos_geometria = avisos_poligonos_invalidos(alert, agora)
-        if avisos_geometria:
-            alertas_com_geometria_problemática += 1
-            total_geometrias_problematicas += len(avisos_geometria)
-            diagnosticos_geometria.extend(
-                (titulo, ident, aviso) for aviso in avisos_geometria
+    alerts, expired_count = active_alert_entries(root, now)
+    matches: dict[str, tuple[str, list[str]]] = {}
+    metadata_warnings_by_alert: dict[str, list[str]] = {}
+    geometry_diagnostics: list[tuple[str, str, str]] = []
+    circles = alerts_with_problematic_geometry = total_problematic_geometries = 0
+    for entry, alert in alerts:
+        identifier = alert.findtext("c:identifier", default="sem-id", namespaces=NS)
+        title = entry.findtext("a:title", default="Sem título", namespaces=NS)
+        geometry_warnings = invalid_polygon_warnings(alert, now)
+        if geometry_warnings:
+            alerts_with_problematic_geometry += 1
+            total_problematic_geometries += len(geometry_warnings)
+            geometry_diagnostics.extend(
+                (title, identifier, warning) for warning in geometry_warnings
             )
-        cidades, _, circulos_do_alerta = intersecting_municipalities(alert, limites, municipios, agora)
-        circulos += circulos_do_alerta
-        if cidades:
-            achados[ident] = (titulo, sorted(cidades))
-            avisos_metadados = avisos_metadados_geograficos(alert, municipios)
-            if avisos_metadados:
-                avisos_por_alerta[ident] = avisos_metadados
+        cities, _, alert_circles = intersecting_municipalities(
+            alert, boundaries, municipalities, now
+        )
+        circles += alert_circles
+        if cities:
+            matches[identifier] = (title, sorted(cities))
+            metadata_warnings = geographic_metadata_warnings(alert, municipalities)
+            if metadata_warnings:
+                metadata_warnings_by_alert[identifier] = metadata_warnings
 
     print(f"Entradas no feed: {len(entries)}")
-    print(f"Alertas vigentes examinados: {len(alertas)}")
-    print(f"Alertas vigentes com interseção territorial: {len(achados)}")
+    print(f"Alertas vigentes examinados: {len(alerts)}")
+    print(f"Alertas vigentes com interseção territorial: {len(matches)}")
     print(
         "Diagnóstico CAP: "
-        f"{total_geometrias_problematicas} geometrias poligonais com problemas "
-        f"em {alertas_com_geometria_problemática} alertas vigentes; "
+        f"{total_problematic_geometries} geometrias poligonais com problemas "
+        f"em {alerts_with_problematic_geometry} alertas vigentes; "
         "até 20 detalhes são exibidos abaixo"
     )
-    for titulo, ident, aviso in diagnosticos_geometria[:20]:
-        print(f"  GEOMETRIA: {titulo} [{ident}]: {aviso}")
-    if len(diagnosticos_geometria) > 20:
+    for title, identifier, warning in geometry_diagnostics[:20]:
+        print(f"  GEOMETRIA: {title} [{identifier}]: {warning}")
+    if len(geometry_diagnostics) > 20:
         print(
-            f"  ... {len(diagnosticos_geometria) - 20} diagnóstico(s) adicional(is) omitido(s)"
+            f"  ... {len(geometry_diagnostics) - 20} diagnóstico(s) adicional(is) omitido(s)"
         )
-    for ident, (titulo, cidades) in sorted(achados.items()):
-        print(f"- {titulo} [{ident}]: {', '.join(cidades)}")
-        for aviso in avisos_por_alerta.get(ident, []):
-            print(f"  NOTA DE METADADOS: {aviso}")
-    print(f"Blocos de informação expirados ignorados: {expirados}")
-    print(f"Áreas circulares CAP analisadas: {circulos}")
-    print("Nota: círculos são aproximados por polígonos geodésicos; limites municipais vêm do IBGE.")
+    for identifier, (title, cities) in sorted(matches.items()):
+        print(f"- {title} [{identifier}]: {', '.join(cities)}")
+        for warning in metadata_warnings_by_alert.get(identifier, []):
+            print(f"  NOTA DE METADADOS: {warning}")
+    print(f"Blocos de informação expirados ignorados: {expired_count}")
+    print(f"Áreas circulares CAP analisadas: {circles}")
+    print(
+        "Nota: círculos são aproximados por polígonos geodésicos; "
+        "limites municipais vêm do IBGE."
+    )
 
 
 if __name__ == "__main__":

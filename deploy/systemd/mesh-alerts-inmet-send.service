@@ -1,0 +1,34 @@
+[Unit]
+Description=Mesh Alerts INMET bulletin scheduler (real transmission)
+Documentation=https://github.com/marcelositr/mesh-alerts/blob/main/docs/deploy.md
+Wants=network-online.target
+After=network-online.target
+# Simulação e envio real são mutuamente exclusivos: os dois
+# agendadores escrevem no mesmo banco de boletins.
+Conflicts=mesh-alerts-inmet.service
+
+[Service]
+Type=simple
+User=mesh-alerts
+Group=mesh-alerts
+WorkingDirectory=/var/lib/mesh-alerts
+# MESH_ALERTS_TCP_HOST é obrigatório e vem do arquivo de ambiente
+# (ver deploy/mesh-alerts.env.example). A porta tem padrão 4403 e
+# pode ser sobrescrita no mesmo arquivo. O canal vem de
+# inmet.canal no config.yaml.
+Environment=MESH_ALERTS_TCP_PORT=4403
+EnvironmentFile=/etc/mesh-alerts/mesh-alerts.env
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/opt/mesh-alerts/venv/bin/mesh-alerts-inmet --config /etc/mesh-alerts/config.yaml --loop --send --tcp-host ${MESH_ALERTS_TCP_HOST} --tcp-port ${MESH_ALERTS_TCP_PORT} --database /var/lib/mesh-alerts/inmet-bulletins.sqlite3
+Restart=on-failure
+RestartSec=10s
+StateDirectory=mesh-alerts
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/mesh-alerts
+
+[Install]
+WantedBy=multi-user.target

@@ -4,6 +4,7 @@ Esta seção é destinada a quem desenvolve, revisa ou mantém o `mesh-alerts`.
 
 - [Arquitetura](architecture.md): responsabilidades dos componentes e fluxo de dados.
 - [Desenvolvimento e testes](development.md): ambiente local, suíte automatizada e pontos de entrada do código.
+- [Implantação com systemd](deploy.md): instalação, configuração, units, envio real do INMET, atualização e remoção.
 
 ## Referência do repositório
 

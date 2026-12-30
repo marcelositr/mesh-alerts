@@ -113,7 +113,7 @@ mesh-alerts-inmet --resolve-bulletin 2026-10-22 manha 3524105 --resolution sent|
 
 O serviço CAP persiste estado e fila de saída em SQLite e grava mensagens preparadas no diretório de saída configurado. Os caminhos padrão estão em `config.yaml`; variáveis de ambiente documentadas em [`deploy/mesh-alerts.env.example`](deploy/mesh-alerts.env.example) podem sobrescrever parâmetros de implantação.
 
-Há exemplos de unidades systemd em [`deploy/`](deploy/). A unidade CAP transmite pelo Meshtastic configurado; a unidade INMET permanece em simulação.
+Para rodar como serviço, siga o [guia de implantação com systemd](docs/deploy.md): usuário de sistema, venv em `/opt/mesh-alerts/venv`, configuração em `/etc/mesh-alerts/config.yaml` (exemplo completo em [`deploy/config.example.yaml`](deploy/config.example.yaml)) e estado em `/var/lib/mesh-alerts`. Há três units em [`deploy/`](deploy/): CAP (transmite), INMET em simulação e INMET com envio real — simulação e envio são mutuamente exclusivos.
 
 ## Documentação técnica
 

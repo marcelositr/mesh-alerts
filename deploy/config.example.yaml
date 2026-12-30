@@ -1,0 +1,80 @@
+# Exemplo completo de configuração para implantação via systemd.
+# Copie para /etc/mesh-alerts/config.yaml e edite municípios, host
+# do nó Meshtastic e canais para o seu ambiente (ver docs/deploy.md).
+# Os códigos IBGE devem ser strings de sete dígitos.
+
+regiao:
+  nome: "Região de Ituverava"
+  estado: "São Paulo"
+  uf: "SP"
+
+municipios:
+  - nome: "Aramina"
+    codigo_ibge: "3503000"
+    uf: "SP"
+  - nome: "Buritizal"
+    codigo_ibge: "3508207"
+    uf: "SP"
+  - nome: "Guará"
+    codigo_ibge: "3517703"
+    uf: "SP"
+  - nome: "Igarapava"
+    codigo_ibge: "3520103"
+    uf: "SP"
+  - nome: "Ituverava"
+    codigo_ibge: "3524105"
+    uf: "SP"
+  - nome: "Miguelópolis"
+    codigo_ibge: "3529708"
+    uf: "SP"
+
+meshtastic:
+  host: "meshtastic-node.local"
+  porta: 4403
+  canal: 2
+  destino: "^all"
+
+servico:
+  intervalo_segundos: 60
+  banco: "/var/lib/mesh-alerts/alerts.sqlite3"
+  diretorio_txt: "/var/lib/mesh-alerts/output"
+  nivel_log: "INFO"
+  timeout_http_segundos: 25
+  tentativas_feed: 3
+  tentativas_malha_ibge: 2
+  # Orçamento por mensagem em bytes UTF-8 (não caracteres); máximo 220.
+  limite_mensagem_caracteres: 220
+  # Pausa para permitir que o pacote enfileirado seja transmitido pelo rádio.
+  # Mínimo validado: 5 segundos.
+  intervalo_entre_mensagens_segundos: 5
+  # Teto de mensagens despachadas por ciclo; o restante aguarda o próximo
+  # ciclo, em ordem de severidade/urgência e depois idade.
+  max_mensagens_por_ciclo: 5
+  # Malha municipal do IBGE renovada em segundo plano neste intervalo;
+  # falha de renovação mantém a malha anterior com aviso no log.
+  renovacao_malha_ibge_dias: 30
+  # Idade máxima do cache da malha aceita como fallback na inicialização.
+  idade_maxima_cache_malha_dias: 90
+  # Retenção dos payloads no banco (alertas CAP inativos e textos já
+  # despachados/falhados). As chaves de deduplicação são preservadas:
+  # alerta antigo retransmitido continua reconhecido como duplicado.
+  retencao_payload_dias: 90
+
+fontes:
+  feed_cap: "https://idapfile.mdr.gov.br/idap/api/rss/cap"
+  malhas_ibge: "https://servicodados.ibge.gov.br/api/v3/malhas/municipios"
+
+inmet:
+  canal: 1
+  previsao_url: "https://apiprevmet3.inmet.gov.br/previsao"
+  fuso_horario: "America/Sao_Paulo"
+  timeout_segundos: 30
+  janela_recuperacao_minutos: 30
+  horarios:
+    "06:00": "manha"
+    "12:00": "tarde"
+    "18:00": "noite"
+  # Mínimo validado: 5 segundos.
+  intervalo_entre_mensagens_segundos: 5
+  intervalo_entre_municipios_segundos: 30
+

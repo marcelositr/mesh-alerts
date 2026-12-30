@@ -1,5 +1,6 @@
 [Unit]
 Description=Mesh Alerts CAP to Meshtastic service
+Documentation=https://github.com/marcelositr/mesh-alerts/blob/main/docs/deploy.md
 Wants=network-online.target
 After=network-online.target
 
@@ -7,9 +8,13 @@ After=network-online.target
 Type=simple
 User=mesh-alerts
 Group=mesh-alerts
-WorkingDirectory=/opt/mesh-alerts
-EnvironmentFile=/etc/mesh-alerts/mesh-alerts.env
-ExecStart=/opt/mesh-alerts/.venv/bin/python -m mesh_alerts.service
+# Layout documentado em docs/deploy.md: venv em /opt/mesh-alerts/venv,
+# configuração em /etc/mesh-alerts/config.yaml, estado em
+# /var/lib/mesh-alerts (StateDirectory). Nenhum caminho é assumido
+# sem estar escrito aqui ou no guia.
+WorkingDirectory=/var/lib/mesh-alerts
+EnvironmentFile=-/etc/mesh-alerts/mesh-alerts.env
+ExecStart=/opt/mesh-alerts/venv/bin/mesh-alerts-service --config /etc/mesh-alerts/config.yaml
 Restart=on-failure
 RestartSec=10s
 TimeoutStopSec=30s

@@ -1,15 +1,22 @@
 [Unit]
 Description=Mesh Alerts INMET bulletin scheduler (simulation mode)
+Documentation=https://github.com/marcelositr/mesh-alerts/blob/main/docs/deploy.md
 Wants=network-online.target
 After=network-online.target
+# Simulação e envio real são mutuamente exclusivos: os dois
+# agendadores escrevem no mesmo banco de boletins.
+Conflicts=mesh-alerts-inmet-send.service
 
 [Service]
 Type=simple
 User=mesh-alerts
 Group=mesh-alerts
-WorkingDirectory=/opt/mesh-alerts
+WorkingDirectory=/var/lib/mesh-alerts
+EnvironmentFile=-/etc/mesh-alerts/mesh-alerts.env
 Environment=PYTHONUNBUFFERED=1
-ExecStart=/opt/mesh-alerts/.venv/bin/mesh-alerts-inmet --loop --database /var/lib/mesh-alerts/inmet-bulletins.sqlite3
+# Sem --send: apenas simula e registra os boletins. Para transmitir,
+# use mesh-alerts-inmet-send.service (ver docs/deploy.md).
+ExecStart=/opt/mesh-alerts/venv/bin/mesh-alerts-inmet --config /etc/mesh-alerts/config.yaml --loop --database /var/lib/mesh-alerts/inmet-bulletins.sqlite3
 Restart=on-failure
 RestartSec=10s
 StateDirectory=mesh-alerts

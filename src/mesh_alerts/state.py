@@ -81,16 +81,18 @@ def _queue_messages(
         if cursor.rowcount:
             queued += cursor.rowcount
         elif resurrect_invalidated:
-            placeholders = ", ".join("?" for _ in _INVALIDATED_BEFORE_CURRENT_ERRORS)
-            cursor = connection.execute(
-                f"""UPDATE outbox
-                    SET status='pending', message_text=?, destination=?,
-                        updated_at=?, last_error=NULL
-                    WHERE message_key=? AND status='failed'
-                      AND last_error IN ({placeholders})""",
-                (message, destination, now_text, message_key, *_INVALIDATED_BEFORE_CURRENT_ERRORS),
-            )
-            queued += cursor.rowcount
+            # One literal UPDATE per known invalidation error: the query text
+            # never depends on data, only bound parameters do.
+            for invalidated_error in _INVALIDATED_BEFORE_CURRENT_ERRORS:
+                cursor = connection.execute(
+                    """UPDATE outbox
+                        SET status='pending', message_text=?, destination=?,
+                            updated_at=?, last_error=NULL
+                        WHERE message_key=? AND status='failed'
+                          AND last_error=?""",
+                    (message, destination, now_text, message_key, invalidated_error),
+                )
+                queued += cursor.rowcount
     return queued
 
 

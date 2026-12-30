@@ -1,18 +1,71 @@
-name: Python security and quality
+name: CI
+
+# Testes e segurança num workflow só (auditoria 2026-12-30, M9).
+# Push só na main e PR: push de branch com PR aberto não duplica runs.
+# Nomes de job preservados dos workflows antigos (required checks).
 
 on:
   push:
-    branches: ["**"]
+    branches: ["main"]
   pull_request:
-
-permissions:
-  contents: read
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
+permissions:
+  contents: read
+
 jobs:
+  unit-tests:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.10", "3.11", "3.12", "3.13"]
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: ${{ matrix.python-version }}
+      - name: Install dependencies
+        run: python -m pip install -e .
+      - name: Compile source and tests
+        run: python -m compileall -q src tests
+      - name: Run unit tests
+        run: python -m unittest discover -s tests -v
+      - name: Check dependency consistency
+        run: python -m pip check
+
+  build-package:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - name: Install build frontend
+        run: python -m pip install build==1.6.1
+      - name: Build wheel and source distribution
+        run: python -m build
+      - name: Install built wheel
+        run: python -m pip install dist/*.whl
+      - name: Smoke-test installed command entry points
+        run: |
+          mesh-alerts-validate --help
+          mesh-alerts-service --help
+          mesh-alerts-inmet --help
+      - name: Run tests against installed wheel
+        run: python -m unittest discover -s tests -v
+
   static-analysis:
     name: Python static analysis
     runs-on: ubuntu-latest
@@ -28,7 +81,7 @@ jobs:
       - name: Install project and analysis tools
         run: |
           python -m pip install -e .
-          python -m pip install ruff bandit pip-audit
+          python -m pip install ruff==0.17.8 bandit==1.9.4 pip-audit==2.10.1
       - name: Check Python code with Ruff
         run: ruff check --output-format=github --select E4,E7,E9,F src tests
       - name: Scan Python source with Bandit
@@ -55,7 +108,7 @@ jobs:
       - name: Validate workflow syntax and expressions
         run: actionlint .github/workflows/*.yml
       - name: Install zizmor
-        run: python -m pip install zizmor==1.31.1
+        run: python -m pip install zizmor==1.34.0
       - name: Audit workflow security
         run: zizmor --format=github --min-severity=high .github/workflows
 
